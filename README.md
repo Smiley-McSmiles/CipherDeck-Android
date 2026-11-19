@@ -18,6 +18,14 @@
 
 ---
 
+## Screenshots
+
+| Vault List | Markdown Note | Quick Actions | Settings |
+| :---: | :---: | :---: | :---: |
+| <img src="assets/screenshots/vault-list.png" alt="Vault List" width="210" /> | <img src="assets/screenshots/markdown-note.png" alt="Markdown Note" width="210" /> | <img src="assets/screenshots/quick-actions.png" alt="Quick Actions" width="210" /> | <img src="assets/screenshots/settings.png" alt="Settings" width="210" /> |
+
+---
+
 ## Features
 
 - **Cascade AEAD Encryption (`.cdeck`)** — Keys derived via **Argon2id** + optional **BLAKE3 keyfile** + **HKDF-SHA512**, then encrypted with **AES-256-GCM** wrapped inside **XChaCha20-Poly1305**. Vaults are binary-compatible with [CipherDeck](https://github.com/Smiley-McSmiles/CipherDeck) on Linux.
