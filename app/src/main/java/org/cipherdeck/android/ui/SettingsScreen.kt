@@ -309,7 +309,7 @@ fun SettingsScreen(
                     subtitle = "Version ${BuildConfig.VERSION_NAME} • MIT License\nArgon2id + BLAKE3 + HKDF-SHA512 + AES-256-GCM + XChaCha20-Poly1305 + Ed25519",
                     onClick = {
                         try {
-                            uriHandler.openUri("https://github.com/Smiley-McSmiles/CipherDeck")
+                            uriHandler.openUri("https://github.com/Smiley-McSmiles/CipherDeck-Android")
                         } catch (_: Exception) {
                         }
                     },
