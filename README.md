@@ -1,4 +1,5 @@
 <div align="center">
+  <img src="assets/cipherdeck-icon.svg" alt="CipherDeck Icon" width="120" height="120" />
   <h1>CipherDeck for Android</h1>
   <p>
     <strong>An offline-first, cascade-encrypted password &amp; Markdown note vault for Android</strong><br />
