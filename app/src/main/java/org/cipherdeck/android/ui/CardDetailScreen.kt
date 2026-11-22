@@ -64,11 +64,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,9 +81,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.launch
 import org.cipherdeck.android.core.AttachmentRef
 import org.cipherdeck.android.core.Card
+import org.cipherdeck.android.core.CardDraft
 import org.cipherdeck.android.core.CardKind
 import org.cipherdeck.android.core.PasswordGen
 import org.cipherdeck.android.util.ClipboardUtil
@@ -97,6 +103,8 @@ fun CardDetailScreen(
     cardId: UUID?,
     initialKind: CardKind,
     startInEdit: Boolean,
+    isDraft: Boolean = false,
+    initialDraft: CardDraft? = null,
     onBack: () -> Unit,
     onNavigateToCardByTitle: (String) -> Unit,
 ) {
@@ -133,21 +141,61 @@ fun CardDetailScreen(
     }
 
     // Editable state
-    var kind by remember(cardId) { mutableStateOf(existing?.kind?.value ?: initialKind) }
-    var title by remember(cardId) { mutableStateOf(existing?.title?.value ?: "") }
-    var username by remember(cardId) { mutableStateOf(existing?.username?.value ?: "") }
-    var email by remember(cardId) { mutableStateOf(existing?.email?.value ?: "") }
-    var password by remember(cardId) { mutableStateOf(existing?.password?.value ?: "") }
-    var url by remember(cardId) { mutableStateOf(existing?.url?.value ?: "") }
-    var folder by remember(cardId) { mutableStateOf(existing?.folder?.value ?: "") }
-    var tagsText by remember(cardId) { mutableStateOf(existing?.tags?.value?.joinToString(", ") ?: "") }
-    var iconColor by remember(cardId) { mutableStateOf(existing?.iconColor?.value ?: "blue") }
-    var favorite by remember(cardId) { mutableStateOf(existing?.favorite?.value ?: false) }
-    var notes by remember(cardId) { mutableStateOf(existing?.notesMarkdown?.value ?: "") }
-    val customFields = remember(cardId) {
+    var kind by remember(cardId, isDraft) { mutableStateOf(existing?.kind?.value ?: initialDraft?.kind ?: initialKind) }
+    var title by remember(cardId, isDraft) { mutableStateOf(existing?.title?.value ?: initialDraft?.title ?: "") }
+    var username by remember(cardId, isDraft) { mutableStateOf(existing?.username?.value ?: initialDraft?.username ?: "") }
+    var email by remember(cardId, isDraft) { mutableStateOf(existing?.email?.value ?: initialDraft?.email ?: "") }
+    var password by remember(cardId, isDraft) { mutableStateOf(existing?.password?.value ?: initialDraft?.password ?: "") }
+    var url by remember(cardId, isDraft) { mutableStateOf(existing?.url?.value ?: initialDraft?.url ?: "") }
+    var folder by remember(cardId, isDraft) { mutableStateOf(existing?.folder?.value ?: initialDraft?.folder ?: "") }
+    var tagsText by remember(cardId, isDraft) { mutableStateOf(existing?.tags?.value?.joinToString(", ") ?: initialDraft?.tagsText ?: "") }
+    var iconColor by remember(cardId, isDraft) { mutableStateOf(existing?.iconColor?.value ?: initialDraft?.iconColor ?: "blue") }
+    var favorite by remember(cardId, isDraft) { mutableStateOf(existing?.favorite?.value ?: initialDraft?.favorite ?: false) }
+    var notes by remember(cardId, isDraft) { mutableStateOf(existing?.notesMarkdown?.value ?: initialDraft?.notes ?: "") }
+    val customFields = remember(cardId, isDraft) {
         mutableStateListOf<Triple<String, String, Boolean>>().apply {
-            existing?.customFields?.forEach { (k, v) -> add(Triple(k, v.value.value, v.value.secret)) }
+            if (existing != null) {
+                existing.customFields.forEach { (k, v) -> add(Triple(k, v.value.value, v.value.secret)) }
+            } else if (initialDraft != null) {
+                addAll(initialDraft.customFields)
+            }
         }
+    }
+
+    val buildDraft: () -> CardDraft = {
+        CardDraft(
+            kind = kind,
+            title = title,
+            username = username,
+            email = email,
+            password = password,
+            url = url,
+            folder = folder,
+            tagsText = tagsText,
+            iconColor = iconColor,
+            favorite = favorite,
+            notes = notes,
+            customFields = customFields.toList(),
+        )
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestBuildDraft by rememberUpdatedState(buildDraft)
+    val shouldAutoSaveDraft by rememberUpdatedState(existing == null && editing)
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && shouldAutoSaveDraft) {
+                val draftSnapshot = latestBuildDraft()
+                if (draftSnapshot.hasAnyInput()) {
+                    vm.saveDraft(draftSnapshot)
+                } else if (isDraft) {
+                    vm.clearDraft()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Scaffold(
@@ -156,11 +204,27 @@ fun CardDetailScreen(
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
-                navigationIcon = { CipherBackButton(onBack) },
+                navigationIcon = {
+                    CipherBackButton {
+                        if (isDraft && existing == null && editing) {
+                            val draftSnapshot = buildDraft()
+                            if (draftSnapshot.hasAnyInput()) vm.saveDraft(draftSnapshot)
+                            else vm.clearDraft()
+                        }
+                        onBack()
+                    }
+                },
                 title = {
                     Text(
-                        if (editing) (if (existing == null) "New Card" else "Edit Card")
-                        else (existing?.title?.value?.ifBlank { "Untitled" } ?: "Card"),
+                        if (editing) {
+                            when {
+                                existing != null -> "Edit Card"
+                                isDraft -> "Draft"
+                                else -> "New Card"
+                            }
+                        } else {
+                            existing?.title?.value?.ifBlank { "Untitled" } ?: "Card"
+                        },
                         maxLines = 1,
                     )
                 },

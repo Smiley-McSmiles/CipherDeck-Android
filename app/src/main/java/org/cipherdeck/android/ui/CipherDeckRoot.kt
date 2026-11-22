@@ -35,7 +35,12 @@ import org.cipherdeck.android.core.CardKind
 import java.util.UUID
 
 private sealed class SubPage {
-    data class CardView(val cardId: UUID?, val kind: CardKind, val startInEdit: Boolean) : SubPage()
+    data class CardView(
+        val cardId: UUID?,
+        val kind: CardKind,
+        val startInEdit: Boolean,
+        val fromDraft: Boolean = false,
+    ) : SubPage()
     data object Generator : SubPage()
     data object Merge : SubPage()
     data object Settings : SubPage()
@@ -44,6 +49,7 @@ private sealed class SubPage {
 @Composable
 fun CipherDeckRoot(vm: VaultViewModel) {
     val openVault by vm.openVault.collectAsState()
+    val draft by vm.draft.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
     var backgroundAt by remember { mutableLongStateOf(0L) }
 
@@ -106,8 +112,11 @@ fun CipherDeckRoot(vm: VaultViewModel) {
                     VaultListScreen(
                         vm = vm,
                         state = state,
+                        draft = draft,
                         onOpenCard = { id -> subPage = SubPage.CardView(id, CardKind.Login, false) },
                         onCreateCard = { kind -> subPage = SubPage.CardView(null, kind, true) },
+                        onOpenDraft = { d -> subPage = SubPage.CardView(null, d.kind, true, fromDraft = true) },
+                        onDiscardDraft = { vm.clearDraft() },
                         onOpenGenerator = { subPage = SubPage.Generator },
                         onOpenMerge = { subPage = SubPage.Merge },
                         onOpenSettings = { subPage = SubPage.Settings },
@@ -138,6 +147,8 @@ fun CipherDeckRoot(vm: VaultViewModel) {
                                     cardId = page.cardId,
                                     initialKind = page.kind,
                                     startInEdit = page.startInEdit,
+                                    isDraft = page.fromDraft,
+                                    initialDraft = if (page.fromDraft) draft else null,
                                     onBack = { subPage = null },
                                     onNavigateToCardByTitle = { targetTitle ->
                                         val match = state.vault.activeCards().firstOrNull {

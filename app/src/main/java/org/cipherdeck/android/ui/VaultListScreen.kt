@@ -5,7 +5,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -92,6 +94,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import org.cipherdeck.android.core.Card
+import org.cipherdeck.android.core.CardDraft
 import org.cipherdeck.android.core.CardKind
 import org.cipherdeck.android.core.VaultCrypto
 import org.cipherdeck.android.util.ClipboardUtil
@@ -102,8 +105,11 @@ import java.util.UUID
 fun VaultListScreen(
     vm: VaultViewModel,
     state: OpenVaultState,
+    draft: CardDraft? = null,
     onOpenCard: (UUID) -> Unit,
     onCreateCard: (CardKind) -> Unit,
+    onOpenDraft: (CardDraft) -> Unit = {},
+    onDiscardDraft: () -> Unit = {},
     onOpenGenerator: () -> Unit,
     onOpenMerge: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -321,7 +327,20 @@ fun VaultListScreen(
                 }
             }
 
-            if (cards.isEmpty()) {
+            val showDraft = draft != null &&
+                filter != "trash" &&
+                filter != "favorites" &&
+                folderFilter == null &&
+                (filter == "all" ||
+                    (filter == "logins" && draft.kind == CardKind.Login) ||
+                    (filter == "notes" && draft.kind == CardKind.Note)) &&
+                (search.isBlank() ||
+                    draft.title.contains(search.trim(), true) ||
+                    draft.username.contains(search.trim(), true) ||
+                    draft.email.contains(search.trim(), true) ||
+                    draft.notes.contains(search.trim(), true))
+
+            if (cards.isEmpty() && !showDraft) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
                         Icon(
@@ -352,6 +371,16 @@ fun VaultListScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(top = 4.dp, bottom = 88.dp + navBottom),
                 ) {
+                    if (showDraft) {
+                        val activeDraft = draft!!
+                        item(key = "draft_card") {
+                            DraftCardRow(
+                                draft = activeDraft,
+                                onClick = { onOpenDraft(activeDraft) },
+                                onDiscard = onDiscardDraft,
+                            )
+                        }
+                    }
                     items(cards, key = { it.id }) { card ->
                         CardListRow(
                             card = card,
@@ -465,6 +494,90 @@ fun VaultListScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DraftCardRow(
+    draft: CardDraft,
+    onClick: () -> Unit,
+    onDiscard: () -> Unit,
+) {
+    val draftRed = Color(0xFFE01B24)
+    val kindLabel = if (draft.kind == CardKind.Login) "Login" else "Secure Note"
+    val preview = when (draft.kind) {
+        CardKind.Login -> draft.username.ifBlank { draft.email }.ifBlank { draft.url }
+        CardKind.Note -> draft.notes.lineSequence().firstOrNull { it.isNotBlank() }
+            ?.trim()?.removePrefix("#")?.trim() ?: ""
+    }
+    val subtitle = buildString {
+        if (draft.title.isNotBlank()) {
+            append(draft.title.trim())
+            append(" • ")
+        }
+        append(kindLabel)
+        if (preview.isNotBlank()) {
+            append(" • ")
+            append(preview)
+        }
+    }
+
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = draftRed.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, draftRed.copy(alpha = 0.45f)),
+        tonalElevation = 0.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+            .clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = draftRed,
+                modifier = Modifier.size(44.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = if (draft.kind == CardKind.Login) Icons.Outlined.Key else Icons.Outlined.Description,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(22.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "Draft",
+                    color = draftRed,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    maxLines = 1,
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = draftRed.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onClick = onDiscard, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    Icons.Filled.Close,
+                    contentDescription = "Discard draft",
+                    tint = draftRed.copy(alpha = 0.85f),
+                    modifier = Modifier.size(19.dp),
+                )
             }
         }
     }

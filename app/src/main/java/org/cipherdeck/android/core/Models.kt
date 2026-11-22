@@ -237,6 +237,33 @@ data class Card(
     }
 }
 
+data class CardDraft(
+    val kind: CardKind,
+    val title: String = "",
+    val username: String = "",
+    val email: String = "",
+    val password: String = "",
+    val url: String = "",
+    val folder: String = "",
+    val tagsText: String = "",
+    val iconColor: String = "blue",
+    val favorite: Boolean = false,
+    val notes: String = "",
+    val customFields: List<Triple<String, String, Boolean>> = emptyList(),
+    val updatedAtMs: Long = System.currentTimeMillis(),
+) {
+    fun hasAnyInput(): Boolean =
+        title.isNotBlank() ||
+            username.isNotBlank() ||
+            email.isNotBlank() ||
+            password.isNotEmpty() ||
+            url.isNotBlank() ||
+            folder.isNotBlank() ||
+            tagsText.isNotBlank() ||
+            notes.isNotBlank() ||
+            customFields.any { it.first.isNotBlank() || it.second.isNotBlank() }
+}
+
 data class DeviceIdentity(
     val deviceId: UUID,
     val deviceName: String,

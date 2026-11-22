@@ -10,5 +10,6 @@ local.properties
 *.aab
 *.jks
 *.keystore
+keystore.properties
 novel-settings.toml
 .opencode/

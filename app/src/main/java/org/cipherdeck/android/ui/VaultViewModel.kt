@@ -16,8 +16,10 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.cipherdeck.android.core.AttachmentRef
 import org.cipherdeck.android.core.Card
+import org.cipherdeck.android.core.CardDraft
 import org.cipherdeck.android.core.CardKind
 import org.cipherdeck.android.core.CustomFieldValue
+import org.cipherdeck.android.core.DraftCrypto
 import org.cipherdeck.android.core.Hlc
 import org.cipherdeck.android.core.KdbxImporter
 import org.cipherdeck.android.core.LwwField
@@ -62,7 +64,14 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
+    private val _draft = MutableStateFlow<CardDraft?>(null)
+    val draft: StateFlow<CardDraft?> = _draft.asStateFlow()
+
     private val saveMutex = Mutex()
+    private val draftMutex = Mutex()
+
+    private fun draftFileFor(vaultFile: File): File =
+        File(vaultFile.parentFile, "${vaultFile.name}.draft")
 
     init {
         refreshKnownVaults()
@@ -118,6 +127,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                     v
                 }
                 settings.set("vault.last_file", target.absolutePath)
+                _draft.value = null
                 _openVault.value = OpenVaultState(
                     file = target,
                     vault = vault,
@@ -141,10 +151,13 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             _error.value = null
             try {
                 val creds = VaultCrypto.Credentials(password, keyfileBytes)
-                val dec = withContext(Dispatchers.IO) {
-                    VaultCrypto.decryptVault(file.readBytes(), creds)
+                val (dec, loadedDraft) = withContext(Dispatchers.IO) {
+                    val d = VaultCrypto.decryptVault(file.readBytes(), creds)
+                    val dr = DraftCrypto.loadDraftFile(draftFileFor(file), d.vault.signingSeed)
+                    d to dr
                 }
                 settings.set("vault.last_file", file.absolutePath)
+                _draft.value = loadedDraft
                 _openVault.value = OpenVaultState(
                     file = file,
                     vault = dec.vault,
@@ -217,6 +230,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                     dest to v
                 }
                 settings.set("vault.last_file", target.absolutePath)
+                _draft.value = null
                 _openVault.value = OpenVaultState(
                     file = target,
                     vault = vault,
@@ -236,13 +250,46 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
 
     fun lockVault() {
         _openVault.value = null
+        _draft.value = null
     }
 
     fun deleteKnownVault(file: File) {
         BiometricStore.clearWrappedPassword(getApplication(), file.absolutePath)
         file.delete()
-        if (_openVault.value?.file == file) _openVault.value = null
+        draftFileFor(file).delete()
+        if (_openVault.value?.file == file) {
+            _openVault.value = null
+            _draft.value = null
+        }
         refreshKnownVaults()
+    }
+
+    fun saveDraft(draft: CardDraft) {
+        val cur = _openVault.value ?: return
+        if (!draft.hasAnyInput()) return
+        _draft.value = draft
+        val file = draftFileFor(cur.file)
+        val seed = cur.vault.signingSeed.copyOf()
+        viewModelScope.launch(Dispatchers.IO) {
+            draftMutex.withLock {
+                runCatching {
+                    DraftCrypto.saveDraftFile(file, draft, seed)
+                }
+            }
+        }
+    }
+
+    fun clearDraft() {
+        val cur = _openVault.value
+        _draft.value = null
+        if (cur != null) {
+            val file = draftFileFor(cur.file)
+            viewModelScope.launch(Dispatchers.IO) {
+                draftMutex.withLock {
+                    file.delete()
+                }
+            }
+        }
     }
 
     fun mutateVault(action: (Vault) -> Unit) {
@@ -320,6 +367,9 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                     card.customFields[key] = LwwField(cfVal, Hlc.now(devId), devName)
                 }
             }
+        }
+        if (cardId == null) {
+            clearDraft()
         }
         return resultId
     }
@@ -485,6 +535,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                     VaultCrypto.saveVaultFile(target, outcome.merged, creds, kdf)
                 }
                 settings.set("vault.last_file", target.absolutePath)
+                _draft.value = null
                 _openVault.value = OpenVaultState(
                     file = target,
                     vault = outcome.merged,
