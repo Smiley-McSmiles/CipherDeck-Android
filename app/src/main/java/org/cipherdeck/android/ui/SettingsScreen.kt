@@ -21,6 +21,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Backup
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Favorite
@@ -29,12 +32,17 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Timer
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
@@ -60,13 +68,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.launch
 import org.cipherdeck.android.BuildConfig
 import org.cipherdeck.android.core.VaultCrypto
+import org.cipherdeck.android.sync.SyncScheduler
+import org.cipherdeck.android.sync.VaultMeta
 import org.cipherdeck.android.util.BiometricStore
 import org.cipherdeck.android.util.ClipboardUtil
+import java.text.DateFormat
+import java.util.Date
 
 private val DONATION_OPTIONS = listOf(
     "BTC" to "bc1qy2gtdhnfxp9dcs6v9jda748npmsjx3jgwp99mx",
@@ -98,6 +111,29 @@ fun SettingsScreen(
         mutableStateOf(BiometricStore.hasWrappedPassword(context, state.file.absolutePath))
     }
     var showChangePwDialog by remember { mutableStateOf(false) }
+    var showRestoreConfirmDialog by remember { mutableStateOf(false) }
+    var remoteVaultsList by remember { mutableStateOf<List<VaultMeta>?>(null) }
+
+    val syncBusy by vm.syncBusy.collectAsState()
+    val storedServerUrl = settingsState["sync.server_url"] ?: ""
+    val storedUsername = settingsState["sync.username"] ?: ""
+    val storedAuthToken = settingsState["sync.auth_token"] ?: ""
+    val storedVaultId = settingsState["sync.vault_id"] ?: ""
+    val syncMode = settingsState["sync.mode"] ?: SyncScheduler.MODE_OFF
+    val lastSyncAt = settingsState["sync.last_sync_at"]?.toLongOrNull()
+    val lastSyncStatus = settingsState["sync.last_status"] ?: ""
+    val lastSyncRev = settingsState["sync.last_revision"] ?: ""
+
+    var serverUrlInput by remember(storedServerUrl) { mutableStateOf(storedServerUrl) }
+    var usernameInput by remember(storedUsername) { mutableStateOf(storedUsername) }
+    var syncPasswordInput by remember { mutableStateOf("") }
+    var authTokenInput by remember(storedAuthToken) { mutableStateOf(storedAuthToken) }
+    var vaultIdInput by remember(storedVaultId) { mutableStateOf(storedVaultId) }
+    var showSyncToken by remember { mutableStateOf(false) }
+    var showSyncPassword by remember { mutableStateOf(false) }
+    var embedSyncInVault by remember(state.vault.syncConfig != null) {
+        mutableStateOf(state.vault.syncConfig != null)
+    }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
@@ -274,6 +310,270 @@ fun SettingsScreen(
                 )
             }
 
+            SettingsGroup(
+                title = "Cloud Sync & Backup",
+                supporting = "Syncs the encrypted .cdeck vault file to your Cipherdeck-Server.",
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        SettingsIconTile(Icons.Filled.CloudSync, PastelTiles.cyan)
+                        Column(Modifier.weight(1f)) {
+                            Text("Cipherdeck-Server", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium)
+                            val defaultId = vm.resolveVaultId(state.file, "")
+                            Text(
+                                "Vault ID: ${vaultIdInput.trim().ifEmpty { defaultId }}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (syncBusy) {
+                            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = serverUrlInput,
+                        onValueChange = {
+                            serverUrlInput = it
+                            vm.updateSyncSettings(it, authTokenInput, vaultIdInput, syncMode, usernameInput)
+                        },
+                        label = { Text("Server URL") },
+                        placeholder = { Text("https://vault.example.com") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = usernameInput,
+                        onValueChange = {
+                            usernameInput = it
+                            vm.updateSyncSettings(serverUrlInput, authTokenInput, vaultIdInput, syncMode, it)
+                        },
+                        label = { Text("Username (for login)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = syncPasswordInput,
+                        onValueChange = { syncPasswordInput = it },
+                        label = { Text("Sync Password (never stored)") },
+                        singleLine = true,
+                        visualTransformation = if (showSyncPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showSyncPassword = !showSyncPassword }) {
+                                Icon(
+                                    if (showSyncPassword) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (showSyncPassword) "Hide password" else "Show password",
+                                )
+                            }
+                        },
+                        supportingText = {
+                            Text("Use a dedicated Sync Password separate from your Vault Master Password.")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedButton(
+                        enabled = !syncBusy && serverUrlInput.isNotBlank() && usernameInput.isNotBlank() && syncPasswordInput.isNotBlank(),
+                        onClick = {
+                            vm.loginToSyncServer(serverUrlInput, usernameInput, syncPasswordInput) { res ->
+                                res.onSuccess { loginResp ->
+                                    authTokenInput = loginResp.token
+                                    usernameInput = loginResp.username
+                                    syncPasswordInput = ""
+                                    scope.launch { snackbar.showSnackbar("Signed in as ${loginResp.username}") }
+                                }.onFailure { err ->
+                                    scope.launch { snackbar.showSnackbar(err.message ?: "Login failed") }
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Sign In & Get Token")
+                    }
+
+                    OutlinedTextField(
+                        value = authTokenInput,
+                        onValueChange = {
+                            authTokenInput = it
+                            vm.updateSyncSettings(serverUrlInput, it, vaultIdInput, syncMode, usernameInput)
+                        },
+                        label = { Text("Auth Token") },
+                        singleLine = true,
+                        visualTransformation = if (showSyncToken) VisualTransformation.None else PasswordVisualTransformation(),
+                        trailingIcon = {
+                            IconButton(onClick = { showSyncToken = !showSyncToken }) {
+                                Icon(
+                                    if (showSyncToken) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = if (showSyncToken) "Hide token" else "Show token",
+                                )
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    OutlinedTextField(
+                        value = vaultIdInput,
+                        onValueChange = {
+                            vaultIdInput = it
+                            vm.updateSyncSettings(serverUrlInput, authTokenInput, it, syncMode, usernameInput)
+                        },
+                        label = { Text("Remote Vault ID (optional)") },
+                        placeholder = { Text(vm.resolveVaultId(state.file, "")) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text("Embed Sync Config in .cdeck", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(
+                                "Encrypted inside vault payload (excludes sync password)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = embedSyncInVault,
+                            onCheckedChange = { enable ->
+                                embedSyncInVault = enable
+                                vm.embedSyncConfigInVault(
+                                    enabled = enable,
+                                    serverUrl = serverUrlInput,
+                                    vaultId = vaultIdInput,
+                                    username = usernameInput,
+                                    authToken = authTokenInput,
+                                )
+                                scope.launch {
+                                    snackbar.showSnackbar(
+                                        if (enable) "Sync config embedded in .cdeck" else "Sync config removed from .cdeck",
+                                    )
+                                }
+                            },
+                        )
+                    }
+
+                    Text("Automatic Backup", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(
+                            SyncScheduler.MODE_OFF to "Off / Manual",
+                            SyncScheduler.MODE_DAILY to "Daily",
+                            SyncScheduler.MODE_ON_EDIT to "After Edits",
+                        ).forEach { (modeKey, label) ->
+                            FilterChip(
+                                selected = syncMode == modeKey,
+                                onClick = {
+                                    vm.updateSyncSettings(serverUrlInput, authTokenInput, vaultIdInput, modeKey)
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    val canSync = !syncBusy && serverUrlInput.isNotBlank() && authTokenInput.isNotBlank()
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Button(
+                            enabled = canSync,
+                            onClick = {
+                                vm.updateSyncSettings(serverUrlInput, authTokenInput, vaultIdInput, syncMode)
+                                vm.backupNow { res ->
+                                    scope.launch {
+                                        snackbar.showSnackbar(res.getOrElse { it.message ?: "Backup failed" })
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Filled.CloudUpload, null, Modifier.size(18.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("Sync / Backup Now")
+                        }
+                        OutlinedButton(
+                            enabled = canSync,
+                            onClick = {
+                                vm.updateSyncSettings(serverUrlInput, authTokenInput, vaultIdInput, syncMode)
+                                showRestoreConfirmDialog = true
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Filled.CloudDownload, null, Modifier.size(18.dp))
+                            Spacer(Modifier.size(6.dp))
+                            Text("Restore / Pull")
+                        }
+                    }
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            enabled = !syncBusy && serverUrlInput.isNotBlank(),
+                            onClick = {
+                                vm.updateSyncSettings(serverUrlInput, authTokenInput, vaultIdInput, syncMode, usernameInput)
+                                vm.testSyncConnection(serverUrlInput, authTokenInput, vaultIdInput) { res ->
+                                    scope.launch {
+                                        snackbar.showSnackbar(res.getOrElse { it.message ?: "Connection failed" })
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Test Connection")
+                        }
+                        OutlinedButton(
+                            enabled = canSync,
+                            onClick = {
+                                vm.updateSyncSettings(serverUrlInput, authTokenInput, vaultIdInput, syncMode, usernameInput)
+                                vm.listRemoteVaults(serverUrlInput, authTokenInput) { res ->
+                                    res.onSuccess { list ->
+                                        remoteVaultsList = list
+                                    }.onFailure { err ->
+                                        scope.launch { snackbar.showSnackbar(err.message ?: "Failed to list vaults") }
+                                    }
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Browse Vaults")
+                        }
+                    }
+
+                    val statusLine = buildString {
+                        if (lastSyncStatus.isBlank()) {
+                            append("No sync recorded yet")
+                        } else {
+                            append("Last sync: ")
+                            append(lastSyncStatus)
+                            if (lastSyncRev.isNotBlank() && !lastSyncStatus.startsWith("Error")) {
+                                append(" (rev ")
+                                append(lastSyncRev)
+                                append(")")
+                            }
+                            if (lastSyncAt != null) {
+                                append(" • ")
+                                append(DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(lastSyncAt)))
+                            }
+                        }
+                    }
+                    Text(
+                        statusLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (lastSyncStatus.startsWith("Error")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
             SettingsGroup("Vault & Trusted Devices") {
                 SettingsRow(
                     icon = Icons.Filled.Devices,
@@ -356,6 +656,77 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showChangePwDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (showRestoreConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showRestoreConfirmDialog = false },
+            title = { Text("Sync & Merge from Server?") },
+            text = {
+                Text(
+                    "This will download the remote .cdeck vault and merge it with your local copy (${state.file.name}), " +
+                        "preserving both local and remote edits.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRestoreConfirmDialog = false
+                        vm.restoreFromServer { res ->
+                            scope.launch {
+                                snackbar.showSnackbar(res.getOrElse { it.message ?: "Restore failed" })
+                            }
+                        }
+                    },
+                ) { Text("Restore / Pull") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRestoreConfirmDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    remoteVaultsList?.let { list ->
+        AlertDialog(
+            onDismissRequest = { remoteVaultsList = null },
+            title = { Text("Server Vaults") },
+            text = {
+                if (list.isEmpty()) {
+                    Text("No vaults found on the server for this account yet.")
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (item in list) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        vaultIdInput = item.vaultId
+                                        vm.updateSyncSettings(serverUrlInput, authTokenInput, item.vaultId, syncMode, usernameInput)
+                                        remoteVaultsList = null
+                                        scope.launch { snackbar.showSnackbar("Selected remote vault: ${item.vaultId}") }
+                                    }
+                                    .padding(vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(item.vaultId, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        "rev ${item.revision} • ${item.sizeBytes / 1024} KiB",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Text("Select", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { remoteVaultsList = null }) { Text("Close") }
             },
         )
     }

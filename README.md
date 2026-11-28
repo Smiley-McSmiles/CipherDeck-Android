@@ -83,6 +83,22 @@ Use [`build-apk.sh`](build-apk.sh) to build, `zipalign`, and `apksigner`-sign a 
 
 ---
 
+## Cloud Sync &amp; Automatic Backups (`cipherdeck-server`)
+
+CipherDeck for Android can sync your encrypted `.cdeck` vault with a self-hosted [`cipherdeck-server`](https://github.com/Smiley-McSmiles/cipherdeck-server):
+
+1. **First Launch / Welcome Screen:** Choose **Sync to CipherDeck Sync Server** to sign in and pull an existing vault (or create a new synced vault), or **Use Local .cdeck Files Only**.
+2. **Connect in Settings:** Open **Settings → Cloud Sync &amp; Backup**:
+   - Enter your **Server URL** (e.g. `https://vault.example.com`).
+   - Sign in with your **Username** + **Sync Password** (**Sign In &amp; Get Token** — keep your Sync Password separate from your Vault Master Password), or paste a static bearer token.
+   - Enter a **Vault ID** (or tap **Browse Vaults** to pick an existing remote vault).
+3. **Automatic Backups &amp; CRDT Merge-on-Sync:**
+   - Choose **Off / Manual**, **Daily** (WorkManager 24h periodic sync), or **After Edits** (debounced background sync after adding/editing accounts).
+   - Syncs use `If-Match` / `If-None-Match` and **CRDT-merge** concurrent edits from other devices when unlocked (if a remote change arrives while the vault is locked in the background, the worker refuses to overwrite and merges automatically on next unlock).
+   - Optionally enable **Embed Sync Config in .cdeck** to store your Server URL, Vault ID, Username, and Token inside the encrypted `.cdeck` payload.
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE).

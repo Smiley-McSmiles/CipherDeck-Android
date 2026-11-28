@@ -11,6 +11,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 private val Context.dataStore by preferencesDataStore(name = "cipherdeck_settings")
@@ -28,6 +29,15 @@ class SettingsStore(private val context: Context) {
         "security.biometric_enabled" to "false",
         "general.device_name" to (Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android"),
         "vault.last_file" to "",
+        "sync.server_url" to "",
+        "sync.username" to "",
+        "sync.auth_token" to "",
+        "sync.vault_id" to "",
+        "sync.mode" to "off",
+        "sync.last_sync_at" to "",
+        "sync.last_status" to "",
+        "sync.last_sha256" to "",
+        "sync.last_revision" to "",
     )
 
     private val _state = MutableStateFlow(defaults)
@@ -58,6 +68,28 @@ class SettingsStore(private val context: Context) {
         scope.launch {
             context.dataStore.edit { prefs ->
                 prefs[stringPreferencesKey(key)] = value
+            }
+        }
+    }
+
+    suspend fun snapshot(): Map<String, String> {
+        val prefs = context.dataStore.data.first()
+        val merged = defaults.toMutableMap()
+        for ((k, v) in prefs.asMap()) {
+            merged[k.name] = v.toString()
+        }
+        _state.value = merged
+        return merged
+    }
+
+    suspend fun setMany(values: Map<String, String>) {
+        if (values.isEmpty()) return
+        val next = _state.value.toMutableMap()
+        next.putAll(values)
+        _state.value = next
+        context.dataStore.edit { prefs ->
+            for ((k, v) in values) {
+                prefs[stringPreferencesKey(k)] = v
             }
         }
     }

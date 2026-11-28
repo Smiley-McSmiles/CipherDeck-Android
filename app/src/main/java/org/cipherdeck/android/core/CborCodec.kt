@@ -24,7 +24,8 @@ object CborCodec {
 
     fun encodeVault(vault: Vault): ByteArray {
         val w = Writer()
-        w.writeMapHeader(9)
+        val syncCfg = vault.syncConfig
+        w.writeMapHeader(if (syncCfg != null) 10 else 9)
         w.writeText("format_version"); w.writeUInt(vault.formatVersion.toLong())
         w.writeText("vault_name"); writeLwwField(w, vault.vaultName) { w.writeText(it) }
         w.writeText("device_id"); writeUuid(w, vault.deviceId)
@@ -36,6 +37,10 @@ object CborCodec {
         w.writeText("snapshot_signature")
         val snap = vault.snapshotSignature
         if (snap == null) w.writeNull() else writeSnapshotSignature(w, snap)
+        if (syncCfg != null) {
+            w.writeText("sync_config")
+            writeEmbeddedSyncConfig(w, syncCfg)
+        }
         return w.toByteArray()
     }
 
@@ -51,6 +56,7 @@ object CborCodec {
         val cards = linkedMapOf<UUID, Card>()
         val blobs = linkedMapOf<String, ByteArray>()
         var snapshotSignature: SnapshotSignature? = null
+        var syncConfig: EmbeddedSyncConfig? = null
 
         var i = 0
         while (mapLen == -1 || i < mapLen) {
@@ -101,6 +107,13 @@ object CborCodec {
                         readSnapshotSignature(r)
                     }
                 }
+                "sync_config" -> {
+                    syncConfig = if (r.peekNull()) {
+                        r.readNull(); null
+                    } else {
+                        readEmbeddedSyncConfig(r)
+                    }
+                }
                 else -> r.skipValue()
             }
             i++
@@ -116,6 +129,41 @@ object CborCodec {
             cards = cards,
             blobs = blobs,
             snapshotSignature = snapshotSignature,
+            syncConfig = syncConfig,
+        )
+    }
+
+    private fun writeEmbeddedSyncConfig(w: Writer, cfg: EmbeddedSyncConfig) {
+        w.writeMapHeader(4)
+        w.writeText("server_url"); w.writeText(cfg.serverUrl)
+        w.writeText("vault_id"); w.writeText(cfg.vaultId)
+        w.writeText("username"); w.writeText(cfg.username)
+        w.writeText("auth_token"); w.writeText(cfg.authToken)
+    }
+
+    private fun readEmbeddedSyncConfig(r: Reader): EmbeddedSyncConfig {
+        val n = r.readMapHeader()
+        var serverUrl = ""
+        var vaultId = ""
+        var username = ""
+        var authToken = ""
+        var i = 0
+        while (n == -1 || i < n) {
+            if (n == -1 && r.peekBreak()) { r.readBreak(); break }
+            when (r.readText()) {
+                "server_url" -> serverUrl = r.readText()
+                "vault_id" -> vaultId = r.readText()
+                "username" -> username = r.readText()
+                "auth_token" -> authToken = r.readText()
+                else -> r.skipValue()
+            }
+            i++
+        }
+        return EmbeddedSyncConfig(
+            serverUrl = serverUrl,
+            vaultId = vaultId,
+            username = username,
+            authToken = authToken,
         )
     }
 

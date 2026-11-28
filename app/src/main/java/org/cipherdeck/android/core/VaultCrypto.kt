@@ -301,6 +301,10 @@ object VaultCrypto {
 
     fun saveVaultFile(file: File, vault: Vault, creds: Credentials, kdf: KdfParams = KdfParams.strong()) {
         val bytes = encryptVault(vault, creds, kdf)
+        saveVaultBytes(file, bytes)
+    }
+
+    fun saveVaultBytes(file: File, bytes: ByteArray) {
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile ?: File("."), ".${file.name}.tmp.${java.util.UUID.randomUUID()}")
         try {

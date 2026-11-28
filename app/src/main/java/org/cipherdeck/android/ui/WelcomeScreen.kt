@@ -30,6 +30,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Fingerprint
@@ -72,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import org.cipherdeck.android.core.PasswordGen
 import org.cipherdeck.android.core.VaultCrypto
+import org.cipherdeck.android.sync.VaultMeta
 import org.cipherdeck.android.util.BiometricStore
 
 @Composable
@@ -85,6 +88,7 @@ fun WelcomeScreen(vm: VaultViewModel) {
     var selectedVault by remember { mutableStateOf<KnownVault?>(null) }
     var showCreateDialog by remember { mutableStateOf(false) }
     var showKdbxDialog by remember { mutableStateOf(false) }
+    var showServerSyncDialog by remember { mutableStateOf(false) }
     var kdbxUri by remember { mutableStateOf<Uri?>(null) }
 
     LaunchedEffect(knownVaults) {
@@ -216,11 +220,21 @@ fun WelcomeScreen(vm: VaultViewModel) {
                 }
             }
 
-            SettingsGroup("Get Started") {
+            SettingsGroup(
+                title = if (knownVaults.isEmpty()) "Choose How to Start" else "Sync & Local Vaults",
+            ) {
+                SettingsRow(
+                    icon = Icons.Filled.CloudSync,
+                    tileColor = PastelTiles.cyan,
+                    title = "Sync to CipherDeck Sync Server",
+                    subtitle = "Sign in to list & restore remote vaults, or sync new ones",
+                    onClick = { showServerSyncDialog = true },
+                )
+                SettingsDivider(70)
                 SettingsRow(
                     icon = Icons.Filled.Add,
                     tileColor = PastelTiles.green,
-                    title = "Create New Vault",
+                    title = "Use Local .cdeck Files Only — Create Vault",
                     subtitle = "Argon2id + AES-256-GCM + XChaCha20-Poly1305",
                     onClick = { showCreateDialog = true },
                 )
@@ -228,7 +242,7 @@ fun WelcomeScreen(vm: VaultViewModel) {
                 SettingsRow(
                     icon = Icons.Filled.FileOpen,
                     tileColor = PastelTiles.purple,
-                    title = "Open .cdeck File",
+                    title = "Open Local .cdeck File",
                     subtitle = "Import an existing CipherDeck vault from storage",
                     onClick = { openCdeckLauncher.launch(arrayOf("*/*")) },
                 )
@@ -265,6 +279,21 @@ fun WelcomeScreen(vm: VaultViewModel) {
                 vm.importKdbx(kdbxUri!!, kdbxPw, kdbxKfUri, newPw, newKf) {
                     showKdbxDialog = false
                 }
+            },
+        )
+    }
+
+    if (showServerSyncDialog) {
+        SyncServerSetupDialog(
+            vm = vm,
+            onDismiss = { showServerSyncDialog = false },
+            onPulled = { importedFile ->
+                showServerSyncDialog = false
+                selectedVault = KnownVault(importedFile, importedFile.nameWithoutExtension, null)
+            },
+            onCreateNewSynced = {
+                showServerSyncDialog = false
+                showCreateDialog = true
             },
         )
     }
@@ -474,6 +503,178 @@ private fun CreateVaultDialog(
 }
 
 @Composable
+private fun SyncServerSetupDialog(
+    vm: VaultViewModel,
+    onDismiss: () -> Unit,
+    onPulled: (java.io.File) -> Unit,
+    onCreateNewSynced: () -> Unit,
+) {
+    val settingsState by vm.settings.state.collectAsState()
+    val syncBusy by vm.syncBusy.collectAsState()
+
+    var serverUrl by remember { mutableStateOf(settingsState["sync.server_url"] ?: "") }
+    var username by remember { mutableStateOf(settingsState["sync.username"] ?: "") }
+    var syncPassword by remember { mutableStateOf("") }
+    var authToken by remember { mutableStateOf(settingsState["sync.auth_token"] ?: "") }
+    var showPw by remember { mutableStateOf(false) }
+    var statusMsg by remember { mutableStateOf<String?>(null) }
+    var remoteVaults by remember { mutableStateOf<List<VaultMeta>?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("CipherDeck Sync Server") },
+        text = {
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = { Text("Server URL") },
+                    placeholder = { Text("https://vault.example.com") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = syncPassword,
+                    onValueChange = { syncPassword = it },
+                    label = { Text("Sync Password") },
+                    singleLine = true,
+                    visualTransformation = if (showPw) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showPw = !showPw }) {
+                            Icon(if (showPw) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, null)
+                        }
+                    },
+                    supportingText = {
+                        Text("Use a dedicated Sync Password separate from your Vault Master Password.")
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        enabled = !syncBusy && serverUrl.isNotBlank() && username.isNotBlank() && syncPassword.isNotBlank(),
+                        onClick = {
+                            statusMsg = null
+                            vm.loginToSyncServer(serverUrl, username, syncPassword) { res ->
+                                res.onSuccess { login ->
+                                    authToken = login.token
+                                    username = login.username
+                                    syncPassword = ""
+                                    statusMsg = "Signed in as ${login.username}. Loading vaults..."
+                                    vm.listRemoteVaults(serverUrl, login.token) { listRes ->
+                                        listRes.onSuccess { list ->
+                                            remoteVaults = list
+                                            statusMsg = if (list.isEmpty()) "Signed in. No remote vaults yet." else "Found ${list.size} remote vault(s)."
+                                        }.onFailure { err ->
+                                            statusMsg = err.message ?: "Failed to list vaults"
+                                        }
+                                    }
+                                }.onFailure { err ->
+                                    statusMsg = err.message ?: "Login failed"
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Sign In")
+                    }
+                    OutlinedButton(
+                        enabled = !syncBusy && serverUrl.isNotBlank() && authToken.isNotBlank(),
+                        onClick = {
+                            statusMsg = null
+                            vm.listRemoteVaults(serverUrl, authToken) { listRes ->
+                                listRes.onSuccess { list ->
+                                    remoteVaults = list
+                                    statusMsg = if (list.isEmpty()) "No remote vaults found." else "Found ${list.size} remote vault(s)."
+                                }.onFailure { err ->
+                                    statusMsg = err.message ?: "Failed to list vaults"
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("List Vaults")
+                    }
+                }
+                OutlinedTextField(
+                    value = authToken,
+                    onValueChange = { authToken = it },
+                    label = { Text("Or Paste Auth Token") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                if (syncBusy) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Text("Connecting...", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                statusMsg?.let { msg ->
+                    Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+
+                remoteVaults?.let { list ->
+                    if (list.isNotEmpty()) {
+                        Text("Tap a vault to download & unlock:", style = MaterialTheme.typography.titleSmall)
+                        for (item in list) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable(enabled = !syncBusy) {
+                                        vm.restoreRemoteVaultAsNew(serverUrl, authToken, item.vaultId, username) { file ->
+                                            onPulled(file)
+                                        }
+                                    }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(item.vaultId, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        "rev ${item.revision} • ${item.sizeBytes / 1024} KiB",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Icon(Icons.Filled.CloudDownload, contentDescription = "Download")
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !syncBusy,
+                onClick = {
+                    if (serverUrl.isNotBlank() && authToken.isNotBlank()) {
+                        vm.updateSyncSettings(serverUrl, authToken, "", vm.settings.get("sync.mode"), username)
+                    }
+                    onCreateNewSynced()
+                },
+            ) {
+                Text("Create New Vault")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
 private fun ImportKdbxDialog(
     busy: Boolean,
     onDismiss: () -> Unit,
@@ -533,3 +734,4 @@ private fun ImportKdbxDialog(
         },
     )
 }
+

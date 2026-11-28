@@ -315,6 +315,13 @@ data class SnapshotSignature(
     }
 }
 
+data class EmbeddedSyncConfig(
+    val serverUrl: String = "",
+    val vaultId: String = "",
+    val username: String = "",
+    val authToken: String = "",
+)
+
 class Vault(
     var formatVersion: Int = CURRENT_FORMAT_VERSION,
     var vaultName: LwwField<String>,
@@ -325,6 +332,7 @@ class Vault(
     val cards: MutableMap<UUID, Card> = linkedMapOf(),
     val blobs: MutableMap<String, ByteArray> = linkedMapOf(),
     var snapshotSignature: SnapshotSignature? = null,
+    var syncConfig: EmbeddedSyncConfig? = null,
 ) {
     fun activeCards(): List<Card> = cards.values.filter { !it.isDeleted() }
 
@@ -383,6 +391,7 @@ class Vault(
                 signature = it.signature.copyOf(),
             )
         },
+        syncConfig = syncConfig?.copy(),
     )
 
     companion object {

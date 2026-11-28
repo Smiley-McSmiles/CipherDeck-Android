@@ -17,7 +17,11 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -50,6 +54,7 @@ private sealed class SubPage {
 fun CipherDeckRoot(vm: VaultViewModel) {
     val openVault by vm.openVault.collectAsState()
     val draft by vm.draft.collectAsState()
+    val embeddedSyncPrompt by vm.embeddedSyncPrompt.collectAsState()
     val lifecycleOwner = LocalLifecycleOwner.current
     var backgroundAt by remember { mutableLongStateOf(0L) }
 
@@ -200,6 +205,33 @@ fun CipherDeckRoot(vm: VaultViewModel) {
             label = "welcome_lock",
         ) {
             WelcomeScreen(vm)
+        }
+
+        embeddedSyncPrompt?.let { cfg ->
+            AlertDialog(
+                onDismissRequest = { vm.dismissEmbeddedSyncPrompt() },
+                title = { Text("Embedded Sync Config Found") },
+                text = {
+                    val details = buildString {
+                        append("This vault contains encrypted sync settings:\n")
+                        if (cfg.serverUrl.isNotBlank()) append("• Server: ${cfg.serverUrl}\n")
+                        if (cfg.vaultId.isNotBlank()) append("• Vault ID: ${cfg.vaultId}\n")
+                        if (cfg.username.isNotBlank()) append("• Username: ${cfg.username}\n")
+                        append("\nApply these sync settings to this device?")
+                    }
+                    Text(details)
+                },
+                confirmButton = {
+                    Button(onClick = { vm.acceptEmbeddedSyncPrompt() }) {
+                        Text("Apply")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { vm.dismissEmbeddedSyncPrompt() }) {
+                        Text("Ignore")
+                    }
+                },
+            )
         }
     }
 }

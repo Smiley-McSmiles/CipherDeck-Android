@@ -7,6 +7,8 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -20,6 +22,7 @@ import org.cipherdeck.android.core.CardDraft
 import org.cipherdeck.android.core.CardKind
 import org.cipherdeck.android.core.CustomFieldValue
 import org.cipherdeck.android.core.DraftCrypto
+import org.cipherdeck.android.core.EmbeddedSyncConfig
 import org.cipherdeck.android.core.Hlc
 import org.cipherdeck.android.core.KdbxImporter
 import org.cipherdeck.android.core.LwwField
@@ -27,6 +30,16 @@ import org.cipherdeck.android.core.Vault
 import org.cipherdeck.android.core.VaultCrypto
 import org.cipherdeck.android.core.VaultMerge
 import org.cipherdeck.android.data.SettingsStore
+import org.cipherdeck.android.sync.DownloadOutcome
+import org.cipherdeck.android.sync.LocalVaultSnapshot
+import org.cipherdeck.android.sync.LockedSyncOutcome
+import org.cipherdeck.android.sync.LoginResponse
+import org.cipherdeck.android.sync.SyncClient
+import org.cipherdeck.android.sync.SyncEngine
+import org.cipherdeck.android.sync.SyncException
+import org.cipherdeck.android.sync.SyncScheduler
+import org.cipherdeck.android.sync.UnlockedSyncOutcome
+import org.cipherdeck.android.sync.VaultMeta
 import org.cipherdeck.android.util.BiometricStore
 import java.io.File
 import java.security.SecureRandom
@@ -61,6 +74,12 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     private val _busy = MutableStateFlow(false)
     val busy: StateFlow<Boolean> = _busy.asStateFlow()
 
+    private val _syncBusy = MutableStateFlow(false)
+    val syncBusy: StateFlow<Boolean> = _syncBusy.asStateFlow()
+
+    private val _embeddedSyncPrompt = MutableStateFlow<EmbeddedSyncConfig?>(null)
+    val embeddedSyncPrompt: StateFlow<EmbeddedSyncConfig?> = _embeddedSyncPrompt.asStateFlow()
+
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error.asStateFlow()
 
@@ -69,12 +88,23 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
 
     private val saveMutex = Mutex()
     private val draftMutex = Mutex()
+    private val syncMutex = Mutex()
+    private var onEditSyncJob: Job? = null
 
     private fun draftFileFor(vaultFile: File): File =
         File(vaultFile.parentFile, "${vaultFile.name}.draft")
 
     init {
         refreshKnownVaults()
+        viewModelScope.launch(Dispatchers.IO) {
+            val prefs = settings.snapshot()
+            SyncScheduler.syncScheduleForMode(
+                context = getApplication(),
+                mode = prefs["sync.mode"].orEmpty(),
+                serverUrl = prefs["sync.server_url"].orEmpty(),
+                authToken = prefs["sync.auth_token"].orEmpty(),
+            )
+        }
     }
 
     fun clearError() {
@@ -127,6 +157,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                     v
                 }
                 settings.set("vault.last_file", target.absolutePath)
+                triggerOnEditBackupIfEnabled(target)
                 _draft.value = null
                 _openVault.value = OpenVaultState(
                     file = target,
@@ -158,13 +189,33 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 settings.set("vault.last_file", file.absolutePath)
                 _draft.value = loadedDraft
-                _openVault.value = OpenVaultState(
+                val opened = OpenVaultState(
                     file = file,
                     vault = dec.vault,
                     creds = creds,
                     kdf = dec.header.kdf,
                     signature = dec.signature,
                 )
+                _openVault.value = opened
+                val prefs = settings.snapshot()
+                val embedded = dec.vault.syncConfig
+                if (embedded != null && (embedded.serverUrl.isNotBlank() || embedded.authToken.isNotBlank())) {
+                    val differs = embedded.serverUrl != prefs["sync.server_url"].orEmpty() ||
+                        embedded.vaultId != prefs["sync.vault_id"].orEmpty() ||
+                        embedded.username != prefs["sync.username"].orEmpty() ||
+                        embedded.authToken != prefs["sync.auth_token"].orEmpty()
+                    if (differs) {
+                        _embeddedSyncPrompt.value = embedded
+                    }
+                }
+                if (prefs["sync.last_status"] == LockedSyncOutcome.STATUS_NEEDS_UNLOCK &&
+                    prefs["sync.server_url"].orEmpty().isNotBlank() &&
+                    prefs["sync.auth_token"].orEmpty().isNotBlank()
+                ) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        performUnlockedSync(opened)
+                    }
+                }
                 onDone()
             } catch (e: Exception) {
                 _error.value = e.message ?: "Failed to unlock vault"
@@ -230,6 +281,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                     dest to v
                 }
                 settings.set("vault.last_file", target.absolutePath)
+                triggerOnEditBackupIfEnabled(target)
                 _draft.value = null
                 _openVault.value = OpenVaultState(
                     file = target,
@@ -249,8 +301,11 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun lockVault() {
+        onEditSyncJob?.cancel()
+        onEditSyncJob = null
         _openVault.value = null
         _draft.value = null
+        _embeddedSyncPrompt.value = null
     }
 
     fun deleteKnownVault(file: File) {
@@ -305,6 +360,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             saveMutex.withLock {
                 try {
                     VaultCrypto.saveVaultFile(cur.file, snapshot, cur.creds, cur.kdf)
+                    triggerOnEditBackupIfEnabled(cur.file)
                 } catch (e: Exception) {
                     _error.value = "Failed to save vault: ${e.message}"
                 }
@@ -502,6 +558,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                 val newCreds = VaultCrypto.Credentials(newPassword, newKeyfile)
                 withContext(Dispatchers.IO) {
                     VaultCrypto.saveVaultFile(cur.file, cur.vault, newCreds, newKdf)
+                    triggerOnEditBackupIfEnabled(cur.file)
                 }
                 BiometricStore.clearWrappedPassword(getApplication(), cur.file.absolutePath)
                 _openVault.value = cur.copy(creds = newCreds, kdf = newKdf, revision = cur.revision + 1)
@@ -535,6 +592,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
                     VaultCrypto.saveVaultFile(target, outcome.merged, creds, kdf)
                 }
                 settings.set("vault.last_file", target.absolutePath)
+                triggerOnEditBackupIfEnabled(target)
                 _draft.value = null
                 _openVault.value = OpenVaultState(
                     file = target,
@@ -582,4 +640,336 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0) else null
         }
+
+    fun resolveVaultId(file: File?, configuredId: String = settings.get("sync.vault_id")): String =
+        configuredId.trim().takeIf { it.isNotEmpty() }?.let { SyncClient.sanitizeVaultId(it) }
+            ?: file?.nameWithoutExtension?.let { SyncClient.sanitizeVaultId(it) }
+            ?: "default"
+
+    fun updateSyncSettings(
+        serverUrl: String,
+        authToken: String,
+        vaultId: String,
+        mode: String,
+        username: String = settings.get("sync.username"),
+    ) {
+        val cleanUrl = serverUrl.trim()
+        val cleanToken = authToken.trim()
+        val cleanVaultId = vaultId.trim()
+        val cleanUsername = username.trim()
+        viewModelScope.launch {
+            settings.setMany(
+                mapOf(
+                    "sync.server_url" to cleanUrl,
+                    "sync.username" to cleanUsername,
+                    "sync.auth_token" to cleanToken,
+                    "sync.vault_id" to cleanVaultId,
+                    "sync.mode" to mode,
+                ),
+            )
+            SyncScheduler.syncScheduleForMode(getApplication(), mode, cleanUrl, cleanToken)
+        }
+    }
+
+    fun acceptEmbeddedSyncPrompt() {
+        val cfg = _embeddedSyncPrompt.value ?: return
+        _embeddedSyncPrompt.value = null
+        val mode = settings.get("sync.mode").ifBlank { SyncScheduler.MODE_OFF }
+        updateSyncSettings(
+            serverUrl = cfg.serverUrl,
+            authToken = cfg.authToken,
+            vaultId = cfg.vaultId,
+            mode = mode,
+            username = cfg.username,
+        )
+    }
+
+    fun dismissEmbeddedSyncPrompt() {
+        _embeddedSyncPrompt.value = null
+    }
+
+    fun embedSyncConfigInVault(
+        enabled: Boolean,
+        serverUrl: String,
+        vaultId: String,
+        username: String,
+        authToken: String,
+    ) {
+        val cur = _openVault.value ?: return
+        mutateVault { vault ->
+            vault.syncConfig = if (enabled) {
+                EmbeddedSyncConfig(
+                    serverUrl = serverUrl.trim(),
+                    vaultId = vaultId.trim().ifEmpty { resolveVaultId(cur.file, "") },
+                    username = username.trim(),
+                    authToken = authToken.trim(),
+                )
+            } else {
+                null
+            }
+        }
+    }
+
+    fun loginToSyncServer(
+        serverUrl: String,
+        username: String,
+        password: String,
+        onResult: (Result<LoginResponse>) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _syncBusy.value = true
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val resp = SyncClient.login(serverUrl, username, password)
+                    val cleanUrl = SyncClient.normalizeBaseUrl(serverUrl)
+                    val mode = settings.get("sync.mode").ifBlank { SyncScheduler.MODE_OFF }
+                    settings.setMany(
+                        mapOf(
+                            "sync.server_url" to cleanUrl,
+                            "sync.username" to resp.username,
+                            "sync.auth_token" to resp.token,
+                        ),
+                    )
+                    SyncScheduler.syncScheduleForMode(getApplication(), mode, cleanUrl, resp.token)
+                    resp
+                }
+            }
+            _syncBusy.value = false
+            onResult(result)
+        }
+    }
+
+    fun listRemoteVaults(
+        serverUrl: String = settings.get("sync.server_url"),
+        authToken: String = settings.get("sync.auth_token"),
+        onResult: (Result<List<VaultMeta>>) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _syncBusy.value = true
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    SyncClient.listVaults(serverUrl, authToken)
+                }
+            }
+            _syncBusy.value = false
+            onResult(result)
+        }
+    }
+
+    fun restoreRemoteVaultAsNew(
+        serverUrl: String,
+        authToken: String,
+        vaultId: String,
+        username: String = "",
+        onImported: (File) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _syncBusy.value = true
+            _error.value = null
+            try {
+                val cleanUrl = SyncClient.normalizeBaseUrl(serverUrl)
+                val cleanId = SyncClient.sanitizeVaultId(vaultId)
+                val (dest, sha, rev) = withContext(Dispatchers.IO) {
+                    val outcome = SyncClient.downloadVault(cleanUrl, authToken, cleanId)
+                    val downloaded = when (outcome) {
+                        is DownloadOutcome.Downloaded -> outcome
+                        is DownloadOutcome.NotModified -> error("Empty response from server")
+                    }
+                    VaultCrypto.peekHeader(downloaded.bytes)
+                    val target = uniqueVaultFile("$cleanId.cdeck")
+                    target.writeBytes(downloaded.bytes)
+                    Triple(target, downloaded.sha256, downloaded.revision)
+                }
+                val mode = settings.get("sync.mode").ifBlank { SyncScheduler.MODE_OFF }
+                settings.setMany(
+                    mapOf(
+                        "sync.server_url" to cleanUrl,
+                        "sync.username" to username.trim(),
+                        "sync.auth_token" to authToken.trim(),
+                        "sync.vault_id" to cleanId,
+                        "sync.last_sync_at" to System.currentTimeMillis().toString(),
+                        "sync.last_status" to "OK (Pulled)",
+                        "sync.last_sha256" to sha,
+                        "sync.last_revision" to (rev?.toString() ?: ""),
+                        "vault.last_file" to dest.absolutePath,
+                    ),
+                )
+                SyncScheduler.syncScheduleForMode(getApplication(), mode, cleanUrl, authToken.trim())
+                refreshKnownVaults()
+                onImported(dest)
+            } catch (e: Exception) {
+                _error.value = e.message ?: "Failed to pull vault from server"
+            } finally {
+                _syncBusy.value = false
+            }
+        }
+    }
+
+    private fun triggerOnEditBackupIfEnabled(file: File) {
+        val mode = settings.get("sync.mode")
+        val url = settings.get("sync.server_url").trim()
+        val token = settings.get("sync.auth_token").trim()
+        if (mode == SyncScheduler.MODE_ON_EDIT && url.isNotBlank() && token.isNotBlank()) {
+            val cur = _openVault.value
+            if (cur != null && cur.file == file) {
+                onEditSyncJob?.cancel()
+                onEditSyncJob = viewModelScope.launch(Dispatchers.IO) {
+                    delay(2_500L)
+                    val latest = _openVault.value
+                    if (latest != null && latest.file == file) {
+                        performUnlockedSync(latest)
+                    }
+                }
+            }
+            SyncScheduler.enqueueOnEditBackup(getApplication(), file.absolutePath)
+        }
+    }
+
+    fun testSyncConnection(
+        serverUrl: String = settings.get("sync.server_url"),
+        authToken: String = settings.get("sync.auth_token"),
+        vaultIdOverride: String = settings.get("sync.vault_id"),
+        onResult: (Result<String>) -> Unit,
+    ) {
+        viewModelScope.launch {
+            _syncBusy.value = true
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val health = SyncClient.healthCheck(serverUrl)
+                    val token = authToken.trim()
+                    if (token.isBlank()) {
+                        "Server reachable (v${health.version}); add auth token to sync"
+                    } else {
+                        val vid = resolveVaultId(_openVault.value?.file, vaultIdOverride)
+                        try {
+                            val meta = SyncClient.getMeta(serverUrl, token, vid)
+                            "Connected (v${health.version}) • Remote rev ${meta.revision}"
+                        } catch (e: SyncException) {
+                            if (e.statusCode == 404) {
+                                "Connected (v${health.version}) • Auth OK (no remote backup yet)"
+                            } else {
+                                throw e
+                            }
+                        }
+                    }
+                }
+            }
+            _syncBusy.value = false
+            onResult(result)
+        }
+    }
+
+    private suspend fun performUnlockedSync(cur: OpenVaultState): Result<String> = syncMutex.withLock {
+        runCatching {
+            val prefs = settings.snapshot()
+            val url = prefs["sync.server_url"].orEmpty().trim()
+            val token = prefs["sync.auth_token"].orEmpty().trim()
+            require(url.isNotBlank() && token.isNotBlank()) {
+                "Configure Server URL and Auth Token first"
+            }
+            val vid = resolveVaultId(cur.file, prefs["sync.vault_id"].orEmpty())
+            val lastSha256 = prefs["sync.last_sha256"].orEmpty().trim()
+
+            val outcome = SyncEngine.syncUnlocked(
+                serverUrl = url,
+                token = token,
+                vaultId = vid,
+                lastSha256 = lastSha256,
+                creds = cur.creds,
+                kdf = cur.kdf,
+                readLocalState = {
+                    saveMutex.withLock {
+                        val live = _openVault.value?.takeIf { it.file == cur.file } ?: cur
+                        val bytes = if (live.file.isFile) {
+                            live.file.readBytes()
+                        } else {
+                            VaultCrypto.encryptVault(live.vault, live.creds, live.kdf)
+                        }
+                        LocalVaultSnapshot(live.vault.deepCopy(), bytes)
+                    }
+                },
+                saveMergedLocally = { mergedVault, mergedBytes ->
+                    saveMutex.withLock {
+                        VaultCrypto.saveVaultBytes(cur.file, mergedBytes)
+                        val live = _openVault.value
+                        if (live != null && live.file == cur.file) {
+                            _draft.value = null
+                            _openVault.value = live.copy(
+                                vault = mergedVault,
+                                signature = VaultCrypto.SignatureVerification.VerifiedTrusted,
+                                revision = live.revision + 1,
+                            )
+                        }
+                    }
+                },
+            )
+
+            when (outcome) {
+                is UnlockedSyncOutcome.UpToDate -> {
+                    settings.setMany(
+                        mapOf(
+                            "sync.last_sync_at" to System.currentTimeMillis().toString(),
+                            "sync.last_status" to "OK",
+                            "sync.last_sha256" to outcome.meta.sha256,
+                            "sync.last_revision" to outcome.meta.revision.toString(),
+                        ),
+                    )
+                    "Already up to date (rev ${outcome.meta.revision})"
+                }
+                is UnlockedSyncOutcome.Uploaded -> {
+                    settings.setMany(
+                        mapOf(
+                            "sync.last_sync_at" to System.currentTimeMillis().toString(),
+                            "sync.last_status" to "OK",
+                            "sync.last_sha256" to outcome.meta.sha256,
+                            "sync.last_revision" to outcome.meta.revision.toString(),
+                        ),
+                    )
+                    "Synced to server (rev ${outcome.meta.revision})"
+                }
+                is UnlockedSyncOutcome.MergedAndUploaded -> {
+                    settings.setMany(
+                        mapOf(
+                            "sync.last_sync_at" to System.currentTimeMillis().toString(),
+                            "sync.last_status" to "OK (Merged)",
+                            "sync.last_sha256" to outcome.meta.sha256,
+                            "sync.last_revision" to outcome.meta.revision.toString(),
+                        ),
+                    )
+                    "Merged & synced (${outcome.mergedVault.activeCards().size} active cards, rev ${outcome.meta.revision})"
+                }
+            }
+        }.onFailure { err ->
+            settings.setMany(
+                mapOf(
+                    "sync.last_sync_at" to System.currentTimeMillis().toString(),
+                    "sync.last_status" to "Error: ${err.message ?: "Sync failed"}",
+                ),
+            )
+        }
+    }
+
+    fun backupNow(onResult: (Result<String>) -> Unit) {
+        val cur = _openVault.value ?: return
+        viewModelScope.launch {
+            _syncBusy.value = true
+            val result = withContext(Dispatchers.IO) {
+                performUnlockedSync(cur)
+            }
+            _syncBusy.value = false
+            onResult(result)
+        }
+    }
+
+    fun restoreFromServer(onResult: (Result<String>) -> Unit) {
+        val cur = _openVault.value ?: return
+        viewModelScope.launch {
+            _syncBusy.value = true
+            val result = withContext(Dispatchers.IO) {
+                performUnlockedSync(cur)
+            }
+            _syncBusy.value = false
+            onResult(result)
+        }
+    }
 }
