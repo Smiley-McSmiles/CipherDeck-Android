@@ -65,6 +65,8 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -123,10 +125,25 @@ fun CardDetailScreen(
     var confirmDelete by remember { mutableStateOf(false) }
     var pendingExportAtt by remember { mutableStateOf<AttachmentRef?>(null) }
 
+    val vmError by vm.error.collectAsState()
+    LaunchedEffect(vmError) {
+        val msg = vmError ?: return@LaunchedEffect
+        snackbar.showSnackbar(msg)
+        vm.clearError()
+    }
+
     val attachLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null && existing != null) {
-            vm.addAttachment(existing.id, uri)
-            scope.launch { snackbar.showSnackbar("Attachment added") }
+            vm.addAttachment(
+                cardId = existing.id,
+                uri = uri,
+                onSuccess = { att ->
+                    scope.launch { snackbar.showSnackbar("Attached ${att.filename}") }
+                },
+                onError = { msg ->
+                    scope.launch { snackbar.showSnackbar(msg) }
+                },
+            )
         }
     }
 
@@ -479,6 +496,27 @@ fun CardDetailScreen(
                             }
                         }
                     }
+
+                    if (existing != null) {
+                        AttachmentsGroup(
+                            attachments = existing.activeAttachments(),
+                            onAttachClick = { attachLauncher.launch(arrayOf("*/*")) },
+                            onExportClick = { att ->
+                                pendingExportAtt = att
+                                exportAttLauncher.launch(att.filename)
+                            },
+                            onRemoveClick = { key -> vm.removeAttachment(existing.id, key) },
+                        )
+                    } else {
+                        SettingsGroup("Attachments (< 1 MB)") {
+                            Text(
+                                "Save card first to attach files (< 1 MB).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(16.dp),
+                            )
+                        }
+                    }
                 }
             } else if (existing != null) {
                 var revealPassword by remember { mutableStateOf(false) }
@@ -642,44 +680,15 @@ fun CardDetailScreen(
                         }
                     }
 
-                    SettingsGroup("Attachments") {
-                        existing.attachments.entries.forEachIndexed { idx, (key, field) ->
-                            if (idx > 0) SettingsDivider(16)
-                            val att = field.value
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 16.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Icon(Icons.Filled.AttachFile, null, tint = MaterialTheme.colorScheme.primary)
-                                Spacer(Modifier.width(10.dp))
-                                Column(Modifier.weight(1f)) {
-                                    Text(att.filename, fontWeight = FontWeight.Medium)
-                                    Text("${att.size} bytes", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                IconButton(onClick = {
-                                    pendingExportAtt = att
-                                    exportAttLauncher.launch(att.filename)
-                                }) { Icon(Icons.Filled.Download, "Export") }
-                                IconButton(onClick = { vm.removeAttachment(existing.id, key) }) {
-                                    Icon(Icons.Filled.Delete, "Remove")
-                                }
-                            }
-                        }
-                        if (existing.attachments.isNotEmpty()) SettingsDivider(16)
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .clickable { attachLauncher.launch(arrayOf("*/*")) }
-                                .padding(horizontal = 16.dp, vertical = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Icon(Icons.Filled.Add, null, tint = MaterialTheme.colorScheme.primary)
-                            Spacer(Modifier.width(10.dp))
-                            Text("Add Attachment", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
-                        }
-                    }
+                    AttachmentsGroup(
+                        attachments = existing.activeAttachments(),
+                        onAttachClick = { attachLauncher.launch(arrayOf("*/*")) },
+                        onExportClick = { att ->
+                            pendingExportAtt = att
+                            exportAttLauncher.launch(att.filename)
+                        },
+                        onRemoveClick = { key -> vm.removeAttachment(existing.id, key) },
+                    )
 
                     SettingsGroup("Metadata & History") {
                         SettingsRow(
@@ -781,4 +790,58 @@ private fun CopyableFieldRow(label: String, value: String, onCopy: () -> Unit) {
             Icon(Icons.Filled.ContentCopy, "Copy $label")
         }
     }
+}
+
+@Composable
+private fun AttachmentsGroup(
+    attachments: List<Pair<String, AttachmentRef>>,
+    onAttachClick: () -> Unit,
+    onExportClick: (AttachmentRef) -> Unit,
+    onRemoveClick: (String) -> Unit,
+) {
+    SettingsGroup("Attachments (< 1 MB)") {
+        attachments.forEachIndexed { idx, (key, att) ->
+            if (idx > 0) SettingsDivider(16)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.AttachFile, null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(att.filename, fontWeight = FontWeight.Medium)
+                    Text(
+                        formatAttachmentSize(att.size),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                IconButton(onClick = { onExportClick(att) }) {
+                    Icon(Icons.Filled.Download, "Save / Export")
+                }
+                IconButton(onClick = { onRemoveClick(key) }) {
+                    Icon(Icons.Filled.Delete, "Remove")
+                }
+            }
+        }
+        if (attachments.isNotEmpty()) SettingsDivider(16)
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onAttachClick)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.Add, null, tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.width(10.dp))
+            Text("Attach File", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Medium)
+        }
+    }
+}
+
+private fun formatAttachmentSize(bytes: Long): String = when {
+    bytes < 1024L -> "$bytes B"
+    else -> String.format(java.util.Locale.US, "%.1f KB", bytes / 1024.0)
 }

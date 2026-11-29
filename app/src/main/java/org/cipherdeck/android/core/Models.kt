@@ -190,6 +190,11 @@ data class Card(
             folder.history.size +
             tags.history.size
 
+    fun activeAttachments(): List<Pair<String, AttachmentRef>> =
+        attachments.entries
+            .filter { it.value.value.blake3Hex.isNotEmpty() }
+            .map { it.key to it.value.value }
+
     fun deepCopy(): Card = Card(
         id = id,
         kind = kind.deepCopy(),
@@ -351,11 +356,37 @@ class Vault(
         return hex
     }
 
+    fun addAttachment(cardId: UUID, filename: String, bytes: ByteArray): AttachmentRef {
+        val cleanName = filename.trim()
+        require(cleanName.isNotEmpty()) { "Attachment filename cannot be empty" }
+        require(bytes.size < MAX_ATTACHMENT_BYTES) {
+            "Attachment exceeds 1 MB limit (${bytes.size} bytes; must be < $MAX_ATTACHMENT_BYTES bytes)"
+        }
+        val card = cards[cardId] ?: throw IllegalArgumentException("Card not found")
+        val hex = storeBlob(bytes)
+        val ref = AttachmentRef(hex, cleanName, bytes.size.toLong())
+        val key = UUID.randomUUID().toString()
+        card.attachments[key] = LwwField(ref, Hlc.now(deviceId), deviceName)
+        return ref
+    }
+
+    fun removeAttachment(cardId: UUID, attachmentKey: String): Boolean {
+        val card = cards[cardId] ?: return false
+        val field = card.attachments[attachmentKey] ?: return false
+        if (field.value.blake3Hex.isEmpty()) return false
+        field.set(AttachmentRef("", "", 0L), deviceId, deviceName)
+        gcBlobs()
+        return true
+    }
+
     fun gcBlobs() {
         val referenced = HashSet<String>()
         for (card in cards.values) {
             for (att in card.attachments.values) {
-                referenced.add(att.value.blake3Hex)
+                val hex = att.value.blake3Hex
+                if (hex.isNotEmpty()) {
+                    referenced.add(hex)
+                }
             }
         }
         blobs.keys.retainAll(referenced)
@@ -396,6 +427,7 @@ class Vault(
 
     companion object {
         const val CURRENT_FORMAT_VERSION = 1
+        const val MAX_ATTACHMENT_BYTES = 1024 * 1024 // 1 MiB (strictly < 1_048_576 bytes)
 
         fun create(vaultName: String, deviceName: String): Vault {
             val rng = SecureRandom()

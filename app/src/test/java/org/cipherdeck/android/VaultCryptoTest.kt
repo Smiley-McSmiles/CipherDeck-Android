@@ -140,4 +140,51 @@ class VaultCryptoTest {
         )
         assertTrue(androidFile.exists())
     }
+
+    @Test
+    fun attachmentSizeLimitTombstoneGcAndMerge() {
+        val v1 = Vault.create("Work", "Pixel")
+        val note = Card.new(CardKind.Note, v1.deviceId, "Pixel", "Recovery Keys")
+        v1.addCard(note)
+
+        // Exactly 1 MiB (1_048_576 bytes) must be rejected
+        var rejected = false
+        try {
+            v1.addAttachment(note.id, "too_big.bin", ByteArray(Vault.MAX_ATTACHMENT_BYTES))
+        } catch (_: IllegalArgumentException) {
+            rejected = true
+        }
+        assertTrue("1 MiB attachment should be rejected", rejected)
+
+        // < 1 MiB accepted
+        val payload = "backup-seed-phrase".toByteArray()
+        val ref = v1.addAttachment(note.id, "seed.txt", payload)
+        assertEquals("seed.txt", ref.filename)
+        assertEquals(payload.size.toLong(), ref.size)
+        assertEquals(1, note.activeAttachments().size)
+        assertEquals(1, v1.blobs.size)
+
+        // Clone to second device before removal
+        val v2 = v1.deepCopy()
+
+        // Remove on v1 creates CRDT tombstone and GCs blob
+        val key = note.activeAttachments().first().first
+        assertTrue(v1.removeAttachment(note.id, key))
+        assertEquals(0, note.activeAttachments().size)
+        assertEquals("", note.attachments[key]?.value?.blake3Hex)
+        assertEquals(0, v1.blobs.size)
+
+        // Merge v1 (tombstone) and v2 (still has active attachment): tombstone wins
+        val outcome = VaultMerge.mergeVaults(
+            listOf(
+                VaultMerge.SourceVaultInput("v1", v1),
+                VaultMerge.SourceVaultInput("v2", v2),
+            ),
+            null,
+            "Pixel",
+        )
+        val mergedNote = outcome.merged.cards[note.id]!!
+        assertEquals(0, mergedNote.activeAttachments().size)
+        assertEquals(0, outcome.merged.blobs.size)
+    }
 }

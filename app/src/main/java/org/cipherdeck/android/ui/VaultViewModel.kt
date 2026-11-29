@@ -486,43 +486,58 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun addAttachment(cardId: UUID, uri: Uri) {
+    fun addAttachment(
+        cardId: UUID,
+        uri: Uri,
+        onSuccess: (AttachmentRef) -> Unit = {},
+        onError: (String) -> Unit = { _error.value = it },
+    ) {
         viewModelScope.launch {
             try {
                 val ctx = getApplication<Application>()
                 val (name, bytes) = withContext(Dispatchers.IO) {
                     val fn = queryDisplayName(ctx, uri) ?: "attachment.bin"
-                    val data = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: error("Unable to read attachment")
+                    val data = ctx.contentResolver.openInputStream(uri)?.use { stream ->
+                        val limit = Vault.MAX_ATTACHMENT_BYTES
+                        val buf = ByteArray(8192)
+                        val out = java.io.ByteArrayOutputStream()
+                        while (true) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            if (out.size() + n >= limit) {
+                                throw IllegalArgumentException(
+                                    "File must be smaller than 1 MB (< $limit bytes)",
+                                )
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    } ?: error("Unable to read attachment")
                     fn to data
                 }
+                var addedRef: AttachmentRef? = null
                 mutateVault { vault ->
-                    val card = vault.cards[cardId] ?: return@mutateVault
-                    val hex = vault.storeBlob(bytes)
-                    val ref = AttachmentRef(hex, name, bytes.size.toLong())
-                    val existing = card.attachments[name]
-                    if (existing != null) {
-                        existing.set(ref, vault.deviceId, vault.deviceName)
-                    } else {
-                        card.attachments[name] = LwwField(ref, Hlc.now(vault.deviceId), vault.deviceName)
-                    }
+                    addedRef = vault.addAttachment(cardId, name, bytes)
                 }
+                addedRef?.let(onSuccess)
             } catch (e: Exception) {
-                _error.value = e.message ?: "Failed to attach file"
+                onError(e.message ?: "Failed to attach file")
             }
         }
     }
 
     fun removeAttachment(cardId: UUID, key: String) {
         mutateVault { vault ->
-            vault.cards[cardId]?.attachments?.remove(key)
-            vault.gcBlobs()
+            vault.removeAttachment(cardId, key)
         }
     }
 
     fun exportAttachment(att: AttachmentRef, destUri: Uri, onDone: () -> Unit) {
         val cur = _openVault.value ?: return
-        val bytes = cur.vault.blobs[att.blake3Hex] ?: return
+        val bytes = cur.vault.blobs[att.blake3Hex] ?: run {
+            _error.value = "Attachment data not found"
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 getApplication<Application>().contentResolver.openOutputStream(destUri)?.use {
