@@ -215,12 +215,19 @@ object CborCodec {
         w.writeMapHeader(sorted.size)
         for ((k, v) in sorted) {
             writeUuid(w, k)
-            w.writeMapHeader(6)
+            val fieldCount = 4 +
+                (if (v.mlDsaPubkey.isNotEmpty()) 1 else 0) +
+                (if (v.pqKemPubkey.isNotEmpty()) 1 else 0)
+            w.writeMapHeader(fieldCount)
             w.writeText("device_id"); writeUuid(w, v.deviceId)
             w.writeText("device_name"); w.writeText(v.deviceName)
             w.writeText("ed25519_pubkey"); writeByteArrayAsIntArray(w, v.ed25519Pubkey)
-            w.writeText("ml_dsa_pubkey"); writeByteArrayAsIntArray(w, v.mlDsaPubkey)
-            w.writeText("pq_kem_pubkey"); writeByteArrayAsIntArray(w, v.pqKemPubkey)
+            if (v.mlDsaPubkey.isNotEmpty()) {
+                w.writeText("ml_dsa_pubkey"); writeByteArrayAsIntArray(w, v.mlDsaPubkey)
+            }
+            if (v.pqKemPubkey.isNotEmpty()) {
+                w.writeText("pq_kem_pubkey"); writeByteArrayAsIntArray(w, v.pqKemPubkey)
+            }
             w.writeText("first_seen_ms"); w.writeUInt(v.firstSeenMs)
         }
     }
@@ -268,8 +275,17 @@ object CborCodec {
         }
     }
 
+    private fun isDefaultNoneTotp(f: LwwField<TotpConfig?>): Boolean =
+        f.value == null && f.hlc == Hlc.ZERO && f.authorDevice.isEmpty() && f.history.isEmpty()
+
+    private fun isDefaultEmptyPasskeys(f: LwwField<List<PasskeyCredential>>): Boolean =
+        f.value.isEmpty() && f.hlc == Hlc.ZERO && f.authorDevice.isEmpty() && f.history.isEmpty()
+
     private fun writeCard(w: Writer, c: Card) {
-        w.writeMapHeader(18)
+        val writeTotp = !isDefaultNoneTotp(c.totp)
+        val writePasskeys = !isDefaultEmptyPasskeys(c.passkeys)
+        val fieldCount = 16 + (if (writeTotp) 1 else 0) + (if (writePasskeys) 1 else 0)
+        w.writeMapHeader(fieldCount)
         w.writeText("id"); writeUuid(w, c.id)
         w.writeText("kind"); writeLwwField(w, c.kind) { w.writeText(it.name) }
         w.writeText("title"); writeLwwField(w, c.title) { w.writeText(it) }
@@ -308,14 +324,18 @@ object CborCodec {
                 w.writeText("size"); w.writeUInt(att.size)
             }
         }
-        w.writeText("totp")
-        writeLwwField(w, c.totp) { cfg ->
-            if (cfg == null) w.writeNull() else writeTotpConfig(w, cfg)
+        if (writeTotp) {
+            w.writeText("totp")
+            writeLwwField(w, c.totp) { cfg ->
+                if (cfg == null) w.writeNull() else writeTotpConfig(w, cfg)
+            }
         }
-        w.writeText("passkeys")
-        writeLwwField(w, c.passkeys) { list ->
-            w.writeArrayHeader(list.size)
-            for (pk in list) writePasskey(w, pk)
+        if (writePasskeys) {
+            w.writeText("passkeys")
+            writeLwwField(w, c.passkeys) { list ->
+                w.writeArrayHeader(list.size)
+                for (pk in list) writePasskey(w, pk)
+            }
         }
         w.writeText("created_at_ms"); w.writeUInt(c.createdAtMs)
         w.writeText("deleted")
