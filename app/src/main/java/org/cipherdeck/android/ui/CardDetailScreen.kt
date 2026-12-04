@@ -169,6 +169,7 @@ fun CardDetailScreen(
     var iconColor by remember(cardId, isDraft) { mutableStateOf(existing?.iconColor?.value ?: initialDraft?.iconColor ?: "blue") }
     var favorite by remember(cardId, isDraft) { mutableStateOf(existing?.favorite?.value ?: initialDraft?.favorite ?: false) }
     var notes by remember(cardId, isDraft) { mutableStateOf(existing?.notesMarkdown?.value ?: initialDraft?.notes ?: "") }
+    var totpInput by remember(cardId, isDraft) { mutableStateOf(existing?.totp?.value?.secret ?: "") }
     val customFields = remember(cardId, isDraft) {
         mutableStateListOf<Triple<String, String, Boolean>>().apply {
             if (existing != null) {
@@ -287,6 +288,7 @@ fun CardDetailScreen(
                                     favorite = favorite,
                                     notesMarkdown = notes,
                                     customFields = customFields.toList(),
+                                    totp = org.cipherdeck.android.core.TotpGenerator.parseInput(totpInput),
                                 )
                                 if (existing == null) onBack() else editing = false
                             },
@@ -391,6 +393,15 @@ fun CardDetailScreen(
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            if (kind == CardKind.Login) {
+                                OutlinedTextField(
+                                    value = totpInput,
+                                    onValueChange = { totpInput = it },
+                                    label = { Text("2FA / TOTP Secret or otpauth:// URI") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                             Row(
                                 Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -563,6 +574,47 @@ fun CardDetailScreen(
                     }
 
                     if (existing.kind.value == CardKind.Login) {
+                        val totpCfg = existing.totp.value
+                        if (totpCfg != null) {
+                            var nowSec by remember(totpCfg) { mutableStateOf(System.currentTimeMillis() / 1000L) }
+                            androidx.compose.runtime.LaunchedEffect(totpCfg) {
+                                while (true) {
+                                    nowSec = System.currentTimeMillis() / 1000L
+                                    kotlinx.coroutines.delay(1000L)
+                                }
+                            }
+                            val totpCode = remember(totpCfg, nowSec) {
+                                runCatching { org.cipherdeck.android.core.TotpGenerator.generate(totpCfg, nowSec) }.getOrNull()
+                            }
+                            if (totpCode != null) {
+                                SettingsGroup("Two-Factor Auth (TOTP)") {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                totpCode.code,
+                                                style = MaterialTheme.typography.headlineSmall,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                            Text(
+                                                "Expires in ${totpCode.remainingSeconds}s",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        IconButton(onClick = {
+                                            ClipboardUtil.copy(context, "TOTP code", totpCode.code, true, clearSeconds)
+                                            scope.launch { snackbar.showSnackbar("TOTP code copied") }
+                                        }) {
+                                            Icon(Icons.Filled.ContentCopy, "Copy TOTP")
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         SettingsGroup("Credentials") {
                             if (existing.username.value.isNotBlank()) {
                                 CopyableFieldRow("Username", existing.username.value) {

@@ -1,21 +1,29 @@
 package org.cipherdeck.android.core
 
 import com.github.luben.zstd.Zstd
+import org.bouncycastle.crypto.digests.Blake3Digest
 import org.bouncycastle.crypto.digests.SHA512Digest
 import org.bouncycastle.crypto.generators.Argon2BytesGenerator
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
 import org.bouncycastle.crypto.modes.ChaCha20Poly1305
 import org.bouncycastle.crypto.params.AEADParameters
 import org.bouncycastle.crypto.params.Argon2Parameters
+import org.bouncycastle.crypto.params.Blake3Parameters
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.params.HKDFParameters
 import org.bouncycastle.crypto.params.KeyParameter
+import org.bouncycastle.crypto.params.ParametersWithContext
 import org.bouncycastle.crypto.signers.Ed25519Signer
+import org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters
+import org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters
+import org.bouncycastle.pqc.crypto.mldsa.MLDSAPublicKeyParameters
+import org.bouncycastle.pqc.crypto.mldsa.MLDSASigner
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Arrays
 import javax.crypto.Cipher
@@ -24,12 +32,18 @@ import javax.crypto.spec.SecretKeySpec
 
 object VaultCrypto {
     val FILE_MAGIC = "CDECK\u0000\u0001\u0000".toByteArray(Charsets.ISO_8859_1)
+    val FILE_MAGIC_V2 = "CDECK\u0000\u0002\u0000".toByteArray(Charsets.ISO_8859_1)
     val LEGACY_FILE_MAGIC = "WSAFE\u0000\u0001\u0000".toByteArray(Charsets.ISO_8859_1)
     const val HEADER_LEN = 96
+    const val HEADER_LEN_V2 = 128
     const val PADDING_BUCKET = 4096
     const val FLAG_KEYFILE_USED = 1
+    const val FLAG_PQ_HYBRID = 1 shl 1
+    const val FLAG_RECOVERY_WRAPPED = 1 shl 2
 
-    private val HKDF_INFO = "wsafe-v1-aes256gcm-xchacha20poly1305".toByteArray(Charsets.UTF_8)
+    private val HKDF_INFO_V1 = "wsafe-v1-aes256gcm-xchacha20poly1305".toByteArray(Charsets.UTF_8)
+    private val HKDF_INFO_V2 = "cdeck-v2-pq-aes256gcm-xchacha20poly1305".toByteArray(Charsets.UTF_8)
+    private val ML_DSA_CONTEXT = "cipherdeck-v2".toByteArray(Charsets.UTF_8)
 
     data class KdfParams(
         val mCostKib: Int = 131_072,
@@ -79,6 +93,7 @@ object VaultCrypto {
         val version: Int,
         val kdf: KdfParams,
         val keyfileUsed: Boolean,
+        val pqHybrid: Boolean = false,
     )
 
     data class DecryptedVault(
@@ -90,9 +105,27 @@ object VaultCrypto {
     private data class DerivedKeys(
         val aesKey: ByteArray,
         val chachaKey: ByteArray,
+        val commitKey: ByteArray = ByteArray(32),
     )
 
-    private fun deriveKeys(creds: Credentials, salt: ByteArray, kdf: KdfParams): DerivedKeys {
+    private fun blake3Xof64(input: ByteArray): ByteArray {
+        val d = Blake3Digest(256)
+        d.update(input, 0, input.size)
+        val out = ByteArray(64)
+        d.doOutput(out, 0, 64)
+        return out
+    }
+
+    private fun blake3KeyedHash(key32: ByteArray, data: ByteArray): ByteArray {
+        val d = Blake3Digest(256)
+        d.init(Blake3Parameters.key(key32))
+        d.update(data, 0, data.size)
+        val out = ByteArray(32)
+        d.doFinal(out, 0)
+        return out
+    }
+
+    private fun deriveKeysV1(creds: Credentials, salt: ByteArray, kdf: KdfParams): DerivedKeys {
         require(creds.password.isNotEmpty() || creds.keyfileBytes != null) {
             "Password or keyfile is required"
         }
@@ -114,7 +147,7 @@ object VaultCrypto {
 
         val hkdfSalt = creds.keyfileBytes?.let { blake3Bytes(it) }
         val hkdf = HKDFBytesGenerator(SHA512Digest())
-        hkdf.init(HKDFParameters(argonOut, hkdfSalt, HKDF_INFO))
+        hkdf.init(HKDFParameters(argonOut, hkdfSalt, HKDF_INFO_V1))
         val okm = ByteArray(64)
         hkdf.generateBytes(okm, 0, 64)
         Arrays.fill(argonOut, 0.toByte())
@@ -126,20 +159,78 @@ object VaultCrypto {
         return DerivedKeys(aesKey, chachaKey)
     }
 
+    private fun deriveKeysV2(creds: Credentials, salt: ByteArray, kdf: KdfParams): DerivedKeys {
+        require(creds.password.isNotEmpty() || creds.keyfileBytes != null) {
+            "Password or keyfile is required"
+        }
+        kdf.validate()
+
+        val argonParams = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+            .withVersion(Argon2Parameters.ARGON2_VERSION_13)
+            .withMemoryAsKB(kdf.mCostKib)
+            .withIterations(kdf.tCost)
+            .withParallelism(kdf.pCost)
+            .withSalt(salt)
+            .build()
+        val gen = Argon2BytesGenerator()
+        gen.init(argonParams)
+        val argonOut = ByteArray(64)
+        val pwBytes = creds.password.toByteArray(Charsets.UTF_8)
+        gen.generateBytes(pwBytes, argonOut)
+        Arrays.fill(pwBytes, 0.toByte())
+
+        val hkdfSalt = creds.keyfileBytes?.let { blake3Xof64(it) }
+        val hkdf = HKDFBytesGenerator(SHA512Digest())
+        hkdf.init(HKDFParameters(argonOut, hkdfSalt, HKDF_INFO_V2))
+        val okm = ByteArray(96)
+        hkdf.generateBytes(okm, 0, 96)
+        Arrays.fill(argonOut, 0.toByte())
+        if (hkdfSalt != null) Arrays.fill(hkdfSalt, 0.toByte())
+
+        val aesKey = okm.copyOfRange(0, 32)
+        val chachaKey = okm.copyOfRange(32, 64)
+        val commitKey = okm.copyOfRange(64, 96)
+        Arrays.fill(okm, 0.toByte())
+        return DerivedKeys(aesKey, chachaKey, commitKey)
+    }
+
     fun signVault(vault: Vault) {
+        vault.formatVersion = Vault.CURRENT_FORMAT_VERSION
+        if (vault.pqSigningSeed.size != 32 || vault.pqSigningSeed.all { it == 0.toByte() }) {
+            val newSeed = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            System.arraycopy(newSeed, 0, vault.pqSigningSeed, 0, 32)
+        }
+
         val priv = Ed25519PrivateKeyParameters(vault.signingSeed, 0)
         val pub = priv.generatePublicKey().encoded
-        val payload = CborCodec.encodeVaultSignable(vault)
+        val mlPriv = MLDSAPrivateKeyParameters(MLDSAParameters.ml_dsa_65, vault.pqSigningSeed)
+        val mlPub = mlPriv.publicKey
+
+        val localDev = vault.trustedDevices[vault.deviceId]
+        if (localDev != null && localDev.mlDsaPubkey.isEmpty()) {
+            vault.trustedDevices[vault.deviceId] = localDev.copy(mlDsaPubkey = mlPub)
+        }
+
+        val payload = CborCodec.encodeVaultSignable(vault, v2 = true)
+
         val signer = Ed25519Signer()
         signer.init(true, priv)
         signer.update(payload, 0, payload.size)
         val sig = signer.generateSignature()
+
+        val mlSigner = MLDSASigner()
+        mlSigner.init(true, ParametersWithContext(mlPriv, ML_DSA_CONTEXT))
+        mlSigner.update(payload, 0, payload.size)
+        val pqSig = mlSigner.generateSignature()
+
         vault.snapshotSignature = SnapshotSignature(
             signerDeviceId = vault.deviceId,
             signerName = vault.deviceName,
             signerPubkey = pub,
+            signerPqPubkey = mlPub,
             signedAtMs = System.currentTimeMillis(),
             signature = sig,
+            pqSignature = pqSig,
         )
     }
 
@@ -148,18 +239,32 @@ object VaultCrypto {
         if (snap.signerPubkey.size != 32 || snap.signature.size != 64) {
             return SignatureVerification.InvalidSignature
         }
+        val isHybrid = snap.pqSignature.isNotEmpty() && snap.signerPqPubkey.isNotEmpty()
         return try {
             val pub = Ed25519PublicKeyParameters(snap.signerPubkey, 0)
-            val payload = CborCodec.encodeVaultSignable(vault)
+            val payload = CborCodec.encodeVaultSignable(vault, v2 = isHybrid)
             val verifier = Ed25519Signer()
             verifier.init(false, pub)
             verifier.update(payload, 0, payload.size)
             if (!verifier.verifySignature(snap.signature)) {
                 return SignatureVerification.InvalidSignature
             }
+            if (isHybrid) {
+                val mlPub = MLDSAPublicKeyParameters(MLDSAParameters.ml_dsa_65, snap.signerPqPubkey)
+                val mlVerifier = MLDSASigner()
+                mlVerifier.init(false, ParametersWithContext(mlPub, ML_DSA_CONTEXT))
+                mlVerifier.update(payload, 0, payload.size)
+                if (!mlVerifier.verifySignature(snap.pqSignature)) {
+                    return SignatureVerification.InvalidSignature
+                }
+            }
             val trusted = vault.trustedDevices[snap.signerDeviceId]
             if (trusted != null && trusted.ed25519Pubkey.contentEquals(snap.signerPubkey)) {
-                SignatureVerification.VerifiedTrusted
+                if (isHybrid && trusted.mlDsaPubkey.isNotEmpty() && !trusted.mlDsaPubkey.contentEquals(snap.signerPqPubkey)) {
+                    SignatureVerification.InvalidSignature
+                } else {
+                    SignatureVerification.VerifiedTrusted
+                }
             } else {
                 SignatureVerification.VerifiedUnknownDevice
             }
@@ -171,19 +276,30 @@ object VaultCrypto {
     fun peekHeader(bytes: ByteArray): VaultHeaderInfo {
         require(bytes.size >= HEADER_LEN) { "File too short for header" }
         val magic = bytes.copyOfRange(0, 8)
-        require(magic.contentEquals(FILE_MAGIC) || magic.contentEquals(LEGACY_FILE_MAGIC)) {
-            "Not a .cdeck vault file"
-        }
+        val isV2 = magic.contentEquals(FILE_MAGIC_V2)
+        val isV1 = magic.contentEquals(FILE_MAGIC) || magic.contentEquals(LEGACY_FILE_MAGIC)
+        require(isV2 || isV1) { "Not a .cdeck vault file" }
+
         val buf = ByteBuffer.wrap(bytes, 8, 20).order(ByteOrder.LITTLE_ENDIAN)
         val version = buf.int
-        require(version == Vault.CURRENT_FORMAT_VERSION) { "Unsupported vault version: $version" }
+        if (isV2) {
+            require(version == Vault.CURRENT_FORMAT_VERSION) { "Unsupported vault version: $version" }
+            require(bytes.size >= HEADER_LEN_V2) { "File too short for v2 header" }
+        } else {
+            require(version == Vault.V1_FORMAT_VERSION) { "Unsupported vault version: $version" }
+        }
         val mCost = buf.int
         val tCost = buf.int
         val pCost = buf.int
         val flags = buf.int
         val kdf = KdfParams(mCost, tCost, pCost)
         kdf.validate()
-        return VaultHeaderInfo(version, kdf, (flags and FLAG_KEYFILE_USED) != 0)
+        return VaultHeaderInfo(
+            version = version,
+            kdf = kdf,
+            keyfileUsed = (flags and FLAG_KEYFILE_USED) != 0,
+            pqHybrid = isV2 || (flags and FLAG_PQ_HYBRID) != 0,
+        )
     }
 
     private fun padToBucket(compressed: ByteArray): ByteArray {
@@ -221,10 +337,13 @@ object VaultCrypto {
         val salt = ByteArray(32).also { rng.nextBytes(it) }
         val innerNonce = ByteArray(12).also { rng.nextBytes(it) }
         val outerNonce = ByteArray(24).also { rng.nextBytes(it) }
-        val flags = if (creds.keyfileBytes != null) FLAG_KEYFILE_USED else 0
+        var flags = FLAG_PQ_HYBRID
+        if (creds.keyfileBytes != null) flags = flags or FLAG_KEYFILE_USED
+        if (vault.recoverySlots.isNotEmpty()) flags = flags or FLAG_RECOVERY_WRAPPED
 
-        val header = ByteArray(HEADER_LEN)
-        System.arraycopy(FILE_MAGIC, 0, header, 0, 8)
+        val keys = deriveKeysV2(creds, salt, kdf)
+        val header = ByteArray(HEADER_LEN_V2)
+        System.arraycopy(FILE_MAGIC_V2, 0, header, 0, 8)
         ByteBuffer.wrap(header, 8, 20).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(Vault.CURRENT_FORMAT_VERSION)
             .putInt(kdf.mCostKib)
@@ -234,8 +353,9 @@ object VaultCrypto {
         System.arraycopy(salt, 0, header, 28, 32)
         System.arraycopy(innerNonce, 0, header, 60, 12)
         System.arraycopy(outerNonce, 0, header, 72, 24)
+        val commitTag = blake3KeyedHash(keys.commitKey, header.copyOfRange(0, 96))
+        System.arraycopy(commitTag, 0, header, 96, 32)
 
-        val keys = deriveKeys(creds, salt, kdf)
         try {
             val aesCipher = Cipher.getInstance("AES/GCM/NoPadding")
             aesCipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(keys.aesKey, "AES"), GCMParameterSpec(128, innerNonce))
@@ -246,25 +366,40 @@ object VaultCrypto {
             val outerCt = xchacha20Poly1305(true, keys.chachaKey, outerNonce, innerCt, header)
             Arrays.fill(innerCt, 0.toByte())
 
-            val out = ByteArray(HEADER_LEN + outerCt.size)
-            System.arraycopy(header, 0, out, 0, HEADER_LEN)
-            System.arraycopy(outerCt, 0, out, HEADER_LEN, outerCt.size)
+            val out = ByteArray(HEADER_LEN_V2 + outerCt.size)
+            System.arraycopy(header, 0, out, 0, HEADER_LEN_V2)
+            System.arraycopy(outerCt, 0, out, HEADER_LEN_V2, outerCt.size)
             return out
         } finally {
             Arrays.fill(keys.aesKey, 0.toByte())
             Arrays.fill(keys.chachaKey, 0.toByte())
+            Arrays.fill(keys.commitKey, 0.toByte())
         }
     }
 
     fun decryptVault(bytes: ByteArray, creds: Credentials): DecryptedVault {
         val headerInfo = peekHeader(bytes)
-        val header = bytes.copyOfRange(0, HEADER_LEN)
-        val outerCt = bytes.copyOfRange(HEADER_LEN, bytes.size)
+        val hdrLen = if (headerInfo.version >= 2) HEADER_LEN_V2 else HEADER_LEN
+        val header = bytes.copyOfRange(0, hdrLen)
+        val outerCt = bytes.copyOfRange(hdrLen, bytes.size)
         val salt = header.copyOfRange(28, 60)
         val innerNonce = header.copyOfRange(60, 72)
         val outerNonce = header.copyOfRange(72, 96)
 
-        val keys = deriveKeys(creds, salt, headerInfo.kdf)
+        val keys = if (headerInfo.version >= 2) {
+            val k = deriveKeysV2(creds, salt, headerInfo.kdf)
+            val expectedTag = blake3KeyedHash(k.commitKey, header.copyOfRange(0, 96))
+            val actualTag = header.copyOfRange(96, 128)
+            if (!MessageDigest.isEqual(expectedTag, actualTag)) {
+                Arrays.fill(k.aesKey, 0.toByte())
+                Arrays.fill(k.chachaKey, 0.toByte())
+                Arrays.fill(k.commitKey, 0.toByte())
+                throw SecurityException("Authentication failed (wrong password or keyfile)")
+            }
+            k
+        } else {
+            deriveKeysV1(creds, salt, headerInfo.kdf)
+        }
         try {
             val innerCt = try {
                 xchacha20Poly1305(false, keys.chachaKey, outerNonce, outerCt, header)
@@ -296,11 +431,23 @@ object VaultCrypto {
         } finally {
             Arrays.fill(keys.aesKey, 0.toByte())
             Arrays.fill(keys.chachaKey, 0.toByte())
+            Arrays.fill(keys.commitKey, 0.toByte())
         }
     }
 
     fun saveVaultFile(file: File, vault: Vault, creds: Credentials, kdf: KdfParams = KdfParams.strong()) {
         val bytes = encryptVault(vault, creds, kdf)
+        // Round-trip verify before replacing live file
+        decryptVault(bytes, creds)
+        if (file.exists() && file.length() >= 8L) {
+            val existing = file.readBytes()
+            if (existing.size >= 8 && (existing.copyOfRange(0, 8).contentEquals(FILE_MAGIC) || existing.copyOfRange(0, 8).contentEquals(LEGACY_FILE_MAGIC))) {
+                val bak = File(file.parentFile ?: File("."), "${file.name}.v1.bak")
+                if (!bak.exists()) {
+                    saveVaultBytes(bak, existing)
+                }
+            }
+        }
         saveVaultBytes(file, bytes)
     }
 

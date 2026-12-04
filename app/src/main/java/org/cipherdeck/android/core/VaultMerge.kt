@@ -85,6 +85,8 @@ object VaultMerge {
         if (target.tags.mergeFrom(incoming.tags, maxHistory)) changed += "Tags"
         if (target.favorite.mergeFrom(incoming.favorite, maxHistory)) changed += "Favorite"
         if (target.iconColor.mergeFrom(incoming.iconColor, maxHistory)) changed += "Icon Color"
+        if (target.totp.mergeFrom(incoming.totp, maxHistory)) changed += "TOTP"
+        if (target.passkeys.mergeFrom(incoming.passkeys, maxHistory)) changed += "Passkeys"
 
         for ((k, incField) in incoming.customFields) {
             val existing = target.customFields[k]
@@ -146,10 +148,32 @@ object VaultMerge {
             )
 
             for ((devId, devInfo) in src.vault.trustedDevices) {
-                merged.trustedDevices.putIfAbsent(devId, devInfo)
+                val existing = merged.trustedDevices[devId]
+                if (existing == null) {
+                    merged.trustedDevices[devId] = devInfo
+                } else if (
+                    (existing.mlDsaPubkey.isEmpty() && devInfo.mlDsaPubkey.isNotEmpty()) ||
+                    (existing.pqKemPubkey.isEmpty() && devInfo.pqKemPubkey.isNotEmpty())
+                ) {
+                    merged.trustedDevices[devId] = existing.copy(
+                        mlDsaPubkey = if (existing.mlDsaPubkey.isEmpty()) devInfo.mlDsaPubkey else existing.mlDsaPubkey,
+                        pqKemPubkey = if (existing.pqKemPubkey.isEmpty()) devInfo.pqKemPubkey else existing.pqKemPubkey,
+                    )
+                }
+            }
+            for (slot in src.vault.recoverySlots) {
+                if (merged.recoverySlots.none { it.slotId == slot.slotId }) {
+                    merged.recoverySlots.add(slot)
+                }
             }
             for ((hex, bytes) in src.vault.blobs) {
                 merged.blobs.putIfAbsent(hex, bytes.copyOf())
+            }
+            for ((cardId, purgeHlc) in src.vault.purgedCards) {
+                val cur = merged.purgedCards[cardId]
+                if (cur == null || purgeHlc > cur) {
+                    merged.purgedCards[cardId] = purgeHlc
+                }
             }
             merged.vaultName.mergeFrom(src.vault.vaultName, opts.maxFieldHistory)
 
@@ -226,6 +250,35 @@ object VaultMerge {
                 }
             }
         }
+
+        // Reconcile purge tombstones against merged cards
+        val survivingPurges = linkedMapOf<UUID, Hlc>()
+        for ((cardId, purgeHlc) in merged.purgedCards) {
+            val card = merged.cards[cardId]
+            if (card != null) {
+                if (purgeHlc >= card.maxHlc()) {
+                    val removed = merged.cards.remove(cardId)
+                    if (removed != null) {
+                        changes += MergeChange(
+                            kind = MergeChangeKind.Deleted,
+                            cardId = removed.id,
+                            cardKind = removed.kind.value,
+                            title = removed.title.value,
+                            username = removed.username.value,
+                            folder = removed.folder.value,
+                            sourceLabel = "Purge tombstone",
+                            changedFields = emptyList(),
+                            details = "Permanently deleted by newer purge tombstone",
+                        )
+                    }
+                    survivingPurges[cardId] = purgeHlc
+                }
+            } else {
+                survivingPurges[cardId] = purgeHlc
+            }
+        }
+        merged.purgedCards.clear()
+        merged.purgedCards.putAll(survivingPurges)
 
         merged.gcBlobs()
         return MergeOutcome(merged, sources, changes)

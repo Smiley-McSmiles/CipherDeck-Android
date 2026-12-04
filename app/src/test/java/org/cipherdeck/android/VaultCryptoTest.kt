@@ -1,6 +1,7 @@
 package org.cipherdeck.android.core
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,8 +29,8 @@ class VaultCryptoTest {
         val creds = VaultCrypto.Credentials("master-password", "keyfile-bytes".toByteArray())
         val encrypted = VaultCrypto.encryptVault(vault, creds, VaultCrypto.KdfParams.testFast())
 
-        // Verify 96-byte header + 4 KiB-aligned ciphertext + 16-byte AES-GCM tag + 16-byte XChaCha tag
-        val ctLen = encrypted.size - VaultCrypto.HEADER_LEN - 32
+        // Verify 128-byte v2 header + 4 KiB-aligned ciphertext + 16-byte AES-GCM tag + 16-byte XChaCha tag
+        val ctLen = encrypted.size - VaultCrypto.HEADER_LEN_V2 - 32
         assertEquals(0, ctLen % VaultCrypto.PADDING_BUCKET)
 
         val dec = VaultCrypto.decryptVault(encrypted, creds)
@@ -186,5 +187,43 @@ class VaultCryptoTest {
         val mergedNote = outcome.merged.cards[note.id]!!
         assertEquals(0, mergedNote.activeAttachments().size)
         assertEquals(0, outcome.merged.blobs.size)
+    }
+
+    @Test
+    fun purgedCardsCrdtTombstoneRoundTripAndMerge() {
+        val v1 = Vault.create("Work", "Pixel")
+        val card = Card.new(CardKind.Login, v1.deviceId, "Pixel", "Old Account").apply {
+            username.set("alice", v1.deviceId, "Pixel")
+            password.set("s3cr3t", v1.deviceId, "Pixel")
+            url.set("https://old.example", v1.deviceId, "Pixel")
+        }
+        v1.addCard(card)
+
+        // Clone to second device before permanent deletion
+        val v2 = v1.deepCopy()
+
+        // Purge on v1 records a CRDT tombstone
+        assertTrue(v1.purgeCard(card.id))
+        assertFalse(v1.cards.containsKey(card.id))
+        assertTrue(v1.purgedCards.containsKey(card.id))
+
+        // CBOR + crypto round-trip preserves purgedCards
+        val creds = VaultCrypto.Credentials("pw")
+        val enc = VaultCrypto.encryptVault(v1, creds, VaultCrypto.KdfParams.testFast())
+        val (dec, _) = VaultCrypto.decryptVault(enc, creds)
+        assertTrue(dec.purgedCards.containsKey(card.id))
+        assertFalse(dec.cards.containsKey(card.id))
+
+        // Merging dec (purged) with v2 (still has card) keeps the card purged
+        val outcome = VaultMerge.mergeVaults(
+            listOf(
+                VaultMerge.SourceVaultInput("v1", dec),
+                VaultMerge.SourceVaultInput("v2", v2),
+            ),
+            null,
+            "Pixel",
+        )
+        assertFalse(outcome.merged.cards.containsKey(card.id))
+        assertTrue(outcome.merged.purgedCards.containsKey(card.id))
     }
 }

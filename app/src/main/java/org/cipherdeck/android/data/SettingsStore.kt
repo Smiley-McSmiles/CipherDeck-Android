@@ -13,11 +13,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import org.cipherdeck.android.util.TokenCrypto
 
 private val Context.dataStore by preferencesDataStore(name = "cipherdeck_settings")
 
 class SettingsStore(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val secretKeys = setOf("sync.auth_token")
 
     private val defaults = mapOf(
         "appearance.style" to "system",
@@ -48,9 +50,22 @@ class SettingsStore(private val context: Context) {
             context.dataStore.data.collect { prefs ->
                 val merged = defaults.toMutableMap()
                 for ((k, v) in prefs.asMap()) {
-                    merged[k.name] = v.toString()
+                    val raw = v.toString()
+                    merged[k.name] = if (k.name in secretKeys) TokenCrypto.decrypt(raw) else raw
                 }
                 _state.value = merged
+                // Migrate legacy plaintext secret values to Keystore-encrypted form
+                val toMigrate = prefs.asMap().entries.filter { (k, v) ->
+                    val s = v.toString()
+                    k.name in secretKeys && s.isNotEmpty() && !TokenCrypto.isEncrypted(s)
+                }
+                if (toMigrate.isNotEmpty()) {
+                    context.dataStore.edit { mutable ->
+                        for ((k, v) in toMigrate) {
+                            mutable[stringPreferencesKey(k.name)] = TokenCrypto.encrypt(v.toString())
+                        }
+                    }
+                }
             }
         }
     }
@@ -66,8 +81,9 @@ class SettingsStore(private val context: Context) {
         next[key] = value
         _state.value = next
         scope.launch {
+            val stored = if (key in secretKeys) TokenCrypto.encrypt(value) else value
             context.dataStore.edit { prefs ->
-                prefs[stringPreferencesKey(key)] = value
+                prefs[stringPreferencesKey(key)] = stored
             }
         }
     }
@@ -76,7 +92,8 @@ class SettingsStore(private val context: Context) {
         val prefs = context.dataStore.data.first()
         val merged = defaults.toMutableMap()
         for ((k, v) in prefs.asMap()) {
-            merged[k.name] = v.toString()
+            val raw = v.toString()
+            merged[k.name] = if (k.name in secretKeys) TokenCrypto.decrypt(raw) else raw
         }
         _state.value = merged
         return merged
@@ -89,7 +106,8 @@ class SettingsStore(private val context: Context) {
         _state.value = next
         context.dataStore.edit { prefs ->
             for ((k, v) in values) {
-                prefs[stringPreferencesKey(k)] = v
+                val stored = if (k in secretKeys) TokenCrypto.encrypt(v) else v
+                prefs[stringPreferencesKey(k)] = stored
             }
         }
     }

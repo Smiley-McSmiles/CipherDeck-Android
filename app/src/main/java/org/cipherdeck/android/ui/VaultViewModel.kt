@@ -26,6 +26,7 @@ import org.cipherdeck.android.core.EmbeddedSyncConfig
 import org.cipherdeck.android.core.Hlc
 import org.cipherdeck.android.core.KdbxImporter
 import org.cipherdeck.android.core.LwwField
+import org.cipherdeck.android.core.TotpConfig
 import org.cipherdeck.android.core.Vault
 import org.cipherdeck.android.core.VaultCrypto
 import org.cipherdeck.android.core.VaultMerge
@@ -96,6 +97,11 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         refreshKnownVaults()
+        viewModelScope.launch {
+            openVault.collect { state ->
+                org.cipherdeck.android.core.VaultSession.update(state?.vault)
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val prefs = settings.snapshot()
             SyncScheduler.syncScheduleForMode(
@@ -382,6 +388,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         favorite: Boolean,
         notesMarkdown: String,
         customFields: List<Triple<String, String, Boolean>>,
+        totp: TotpConfig? = null,
     ): UUID? {
         var resultId: UUID? = cardId
         mutateVault { vault ->
@@ -409,6 +416,9 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
             card.iconColor.set(iconColor, devId, devName)
             card.favorite.set(favorite, devId, devName)
             card.notesMarkdown.set(notesMarkdown, devId, devName)
+            if (card.totp.value != totp) {
+                card.totp.set(totp, devId, devName)
+            }
 
             val newKeys = customFields.map { it.first.trim() }.filter { it.isNotEmpty() }.toSet()
             card.customFields.keys.retainAll(newKeys)
@@ -480,7 +490,7 @@ class VaultViewModel(app: Application) : AndroidViewModel(app) {
         if (cardIds.isEmpty()) return
         mutateVault { vault ->
             for (id in cardIds) {
-                vault.cards.remove(id)
+                vault.purgeCard(id)
             }
             vault.gcBlobs()
         }

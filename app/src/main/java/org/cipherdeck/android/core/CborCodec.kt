@@ -9,31 +9,47 @@ import java.util.UUID
  */
 object CborCodec {
 
-    fun encodeVaultSignable(vault: Vault): ByteArray {
+    fun encodeVaultSignable(vault: Vault, v2: Boolean = vault.formatVersion >= 2): ByteArray {
         val w = Writer()
-        w.writeMapHeader(7)
-        w.writeText("format_version"); w.writeUInt(vault.formatVersion.toLong())
-        w.writeText("vault_name"); writeLwwField(w, vault.vaultName) { w.writeText(it) }
-        w.writeText("device_id"); writeUuid(w, vault.deviceId)
-        w.writeText("device_name"); w.writeText(vault.deviceName)
-        w.writeText("trusted_devices"); writeTrustedDevices(w, vault.trustedDevices)
-        w.writeText("cards"); writeCards(w, vault.cards)
-        w.writeText("blobs"); writeBlobs(w, vault.blobs)
+        if (v2) {
+            w.writeMapHeader(9)
+            w.writeText("format_version"); w.writeUInt(vault.formatVersion.toLong())
+            w.writeText("vault_name"); writeLwwField(w, vault.vaultName) { w.writeText(it) }
+            w.writeText("device_id"); writeUuid(w, vault.deviceId)
+            w.writeText("device_name"); w.writeText(vault.deviceName)
+            w.writeText("trusted_devices"); writeTrustedDevices(w, vault.trustedDevices)
+            w.writeText("cards"); writeCards(w, vault.cards)
+            w.writeText("purged_cards"); writePurgedCards(w, vault.purgedCards)
+            w.writeText("blobs"); writeBlobs(w, vault.blobs)
+            w.writeText("recovery_slots"); writeRecoverySlots(w, vault.recoverySlots)
+        } else {
+            w.writeMapHeader(7)
+            w.writeText("format_version"); w.writeUInt(vault.formatVersion.toLong())
+            w.writeText("vault_name"); writeLwwField(w, vault.vaultName) { w.writeText(it) }
+            w.writeText("device_id"); writeUuid(w, vault.deviceId)
+            w.writeText("device_name"); w.writeText(vault.deviceName)
+            w.writeText("trusted_devices"); writeTrustedDevices(w, vault.trustedDevices)
+            w.writeText("cards"); writeCards(w, vault.cards)
+            w.writeText("blobs"); writeBlobs(w, vault.blobs)
+        }
         return w.toByteArray()
     }
 
     fun encodeVault(vault: Vault): ByteArray {
         val w = Writer()
         val syncCfg = vault.syncConfig
-        w.writeMapHeader(if (syncCfg != null) 10 else 9)
+        w.writeMapHeader(if (syncCfg != null) 13 else 12)
         w.writeText("format_version"); w.writeUInt(vault.formatVersion.toLong())
         w.writeText("vault_name"); writeLwwField(w, vault.vaultName) { w.writeText(it) }
         w.writeText("device_id"); writeUuid(w, vault.deviceId)
         w.writeText("device_name"); w.writeText(vault.deviceName)
         w.writeText("signing_seed"); writeByteArrayAsIntArray(w, vault.signingSeed)
+        w.writeText("pq_signing_seed"); writeByteArrayAsIntArray(w, vault.pqSigningSeed)
         w.writeText("trusted_devices"); writeTrustedDevices(w, vault.trustedDevices)
         w.writeText("cards"); writeCards(w, vault.cards)
+        w.writeText("purged_cards"); writePurgedCards(w, vault.purgedCards)
         w.writeText("blobs"); writeBlobs(w, vault.blobs)
+        w.writeText("recovery_slots"); writeRecoverySlots(w, vault.recoverySlots)
         w.writeText("snapshot_signature")
         val snap = vault.snapshotSignature
         if (snap == null) w.writeNull() else writeSnapshotSignature(w, snap)
@@ -52,9 +68,12 @@ object CborCodec {
         var deviceId: UUID? = null
         var deviceName = ""
         var signingSeed = ByteArray(32)
+        var pqSigningSeed = ByteArray(32)
         val trustedDevices = linkedMapOf<UUID, DeviceIdentity>()
         val cards = linkedMapOf<UUID, Card>()
+        val purgedCards = linkedMapOf<UUID, Hlc>()
         val blobs = linkedMapOf<String, ByteArray>()
+        val recoverySlots = mutableListOf<RecoverySlot>()
         var snapshotSignature: SnapshotSignature? = null
         var syncConfig: EmbeddedSyncConfig? = null
 
@@ -67,6 +86,7 @@ object CborCodec {
                 "device_id" -> deviceId = readUuid(r)
                 "device_name" -> deviceName = r.readText()
                 "signing_seed" -> signingSeed = readIntArrayAsByteArray(r)
+                "pq_signing_seed" -> pqSigningSeed = readIntArrayAsByteArray(r)
                 "trusted_devices" -> {
                     val n = r.readMapHeader()
                     var j = 0
@@ -89,6 +109,17 @@ object CborCodec {
                         j++
                     }
                 }
+                "purged_cards" -> {
+                    val n = r.readMapHeader()
+                    var j = 0
+                    while (n == -1 || j < n) {
+                        if (n == -1 && r.peekBreak()) { r.readBreak(); break }
+                        val id = readUuid(r)
+                        val hlc = readHlc(r)
+                        purgedCards[id] = hlc
+                        j++
+                    }
+                }
                 "blobs" -> {
                     val n = r.readMapHeader()
                     var j = 0
@@ -97,6 +128,15 @@ object CborCodec {
                         val hex = r.readText()
                         val data = readIntArrayAsByteArray(r)
                         blobs[hex] = data
+                        j++
+                    }
+                }
+                "recovery_slots" -> {
+                    val n = r.readArrayHeader()
+                    var j = 0
+                    while (n == -1 || j < n) {
+                        if (n == -1 && r.peekBreak()) { r.readBreak(); break }
+                        recoverySlots.add(readRecoverySlot(r))
                         j++
                     }
                 }
@@ -125,9 +165,12 @@ object CborCodec {
             deviceId = deviceId ?: throw IllegalArgumentException("Missing device_id"),
             deviceName = deviceName,
             signingSeed = signingSeed,
+            pqSigningSeed = pqSigningSeed,
             trustedDevices = trustedDevices,
             cards = cards,
+            purgedCards = purgedCards,
             blobs = blobs,
+            recoverySlots = recoverySlots,
             snapshotSignature = snapshotSignature,
             syncConfig = syncConfig,
         )
@@ -172,10 +215,12 @@ object CborCodec {
         w.writeMapHeader(sorted.size)
         for ((k, v) in sorted) {
             writeUuid(w, k)
-            w.writeMapHeader(4)
+            w.writeMapHeader(6)
             w.writeText("device_id"); writeUuid(w, v.deviceId)
             w.writeText("device_name"); w.writeText(v.deviceName)
             w.writeText("ed25519_pubkey"); writeByteArrayAsIntArray(w, v.ed25519Pubkey)
+            w.writeText("ml_dsa_pubkey"); writeByteArrayAsIntArray(w, v.mlDsaPubkey)
+            w.writeText("pq_kem_pubkey"); writeByteArrayAsIntArray(w, v.pqKemPubkey)
             w.writeText("first_seen_ms"); w.writeUInt(v.firstSeenMs)
         }
     }
@@ -185,6 +230,8 @@ object CborCodec {
         var deviceId: UUID? = null
         var deviceName = ""
         var pubkey = ByteArray(32)
+        var mlDsaPubkey = ByteArray(0)
+        var pqKemPubkey = ByteArray(0)
         var firstSeenMs = 0L
         var i = 0
         while (n == -1 || i < n) {
@@ -193,12 +240,14 @@ object CborCodec {
                 "device_id" -> deviceId = readUuid(r)
                 "device_name" -> deviceName = r.readText()
                 "ed25519_pubkey" -> pubkey = readIntArrayAsByteArray(r)
+                "ml_dsa_pubkey" -> mlDsaPubkey = readIntArrayAsByteArray(r)
+                "pq_kem_pubkey" -> pqKemPubkey = readIntArrayAsByteArray(r)
                 "first_seen_ms" -> firstSeenMs = r.readUInt()
                 else -> r.skipValue()
             }
             i++
         }
-        return DeviceIdentity(deviceId!!, deviceName, pubkey, firstSeenMs)
+        return DeviceIdentity(deviceId!!, deviceName, pubkey, mlDsaPubkey, pqKemPubkey, firstSeenMs)
     }
 
     private fun writeCards(w: Writer, cards: Map<UUID, Card>) {
@@ -210,8 +259,17 @@ object CborCodec {
         }
     }
 
+    private fun writePurgedCards(w: Writer, purged: Map<UUID, Hlc>) {
+        val sorted = purged.entries.sortedWith { a, b -> compareUuid(a.key, b.key) }
+        w.writeMapHeader(sorted.size)
+        for ((k, hlc) in sorted) {
+            writeUuid(w, k)
+            writeHlc(w, hlc)
+        }
+    }
+
     private fun writeCard(w: Writer, c: Card) {
-        w.writeMapHeader(16)
+        w.writeMapHeader(18)
         w.writeText("id"); writeUuid(w, c.id)
         w.writeText("kind"); writeLwwField(w, c.kind) { w.writeText(it.name) }
         w.writeText("title"); writeLwwField(w, c.title) { w.writeText(it) }
@@ -250,6 +308,15 @@ object CborCodec {
                 w.writeText("size"); w.writeUInt(att.size)
             }
         }
+        w.writeText("totp")
+        writeLwwField(w, c.totp) { cfg ->
+            if (cfg == null) w.writeNull() else writeTotpConfig(w, cfg)
+        }
+        w.writeText("passkeys")
+        writeLwwField(w, c.passkeys) { list ->
+            w.writeArrayHeader(list.size)
+            for (pk in list) writePasskey(w, pk)
+        }
         w.writeText("created_at_ms"); w.writeUInt(c.createdAtMs)
         w.writeText("deleted")
         val del = c.deleted
@@ -272,6 +339,8 @@ object CborCodec {
         var iconColor: LwwField<String>? = null
         val customFields = linkedMapOf<String, LwwField<CustomFieldValue>>()
         val attachments = linkedMapOf<String, LwwField<AttachmentRef>>()
+        var totp: LwwField<TotpConfig?>? = null
+        var passkeys: LwwField<List<PasskeyCredential>>? = null
         var createdAtMs = 0L
         var deleted: Hlc? = null
 
@@ -323,6 +392,20 @@ object CborCodec {
                         j++
                     }
                 }
+                "totp" -> totp = readLwwField(r) {
+                    if (r.peekNull()) { r.readNull(); null } else readTotpConfig(r)
+                }
+                "passkeys" -> passkeys = readLwwField(r) {
+                    val len = r.readArrayHeader()
+                    val list = mutableListOf<PasskeyCredential>()
+                    var j = 0
+                    while (len == -1 || j < len) {
+                        if (len == -1 && r.peekBreak()) { r.readBreak(); break }
+                        list.add(readPasskey(r))
+                        j++
+                    }
+                    list
+                }
                 "created_at_ms" -> createdAtMs = r.readUInt()
                 "deleted" -> deleted = if (r.peekNull()) { r.readNull(); null } else readHlc(r)
                 else -> r.skipValue()
@@ -344,9 +427,144 @@ object CborCodec {
             iconColor = iconColor ?: LwwField.emptyString(),
             customFields = customFields,
             attachments = attachments,
+            totp = totp ?: LwwField(null, Hlc.ZERO, ""),
+            passkeys = passkeys ?: LwwField(emptyList(), Hlc.ZERO, ""),
             createdAtMs = createdAtMs,
             deleted = deleted,
         )
+    }
+
+    private fun writeTotpConfig(w: Writer, cfg: TotpConfig) {
+        w.writeMapHeader(6)
+        w.writeText("secret"); w.writeText(cfg.secret)
+        w.writeText("issuer"); w.writeText(cfg.issuer)
+        w.writeText("account"); w.writeText(cfg.account)
+        w.writeText("algorithm"); w.writeText(cfg.algorithm.name)
+        w.writeText("digits"); w.writeUInt(cfg.digits.toLong())
+        w.writeText("period"); w.writeUInt(cfg.period.toLong())
+    }
+
+    private fun readTotpConfig(r: Reader): TotpConfig {
+        val n = r.readMapHeader()
+        var secret = ""
+        var issuer = ""
+        var account = ""
+        var alg = TotpAlgorithm.Sha1
+        var digits = 6
+        var period = 30
+        var i = 0
+        while (n == -1 || i < n) {
+            if (n == -1 && r.peekBreak()) { r.readBreak(); break }
+            when (r.readText()) {
+                "secret" -> secret = r.readText()
+                "issuer" -> issuer = r.readText()
+                "account" -> account = r.readText()
+                "algorithm" -> alg = when (r.readText()) {
+                    "Sha256" -> TotpAlgorithm.Sha256
+                    "Sha512" -> TotpAlgorithm.Sha512
+                    else -> TotpAlgorithm.Sha1
+                }
+                "digits" -> digits = r.readUInt().toInt()
+                "period" -> period = r.readUInt().toInt()
+                else -> r.skipValue()
+            }
+            i++
+        }
+        return TotpConfig(secret, issuer, account, alg, digits, period)
+    }
+
+    private fun writePasskey(w: Writer, pk: PasskeyCredential) {
+        w.writeMapHeader(8)
+        w.writeText("rp_id"); w.writeText(pk.rpId)
+        w.writeText("rp_name"); w.writeText(pk.rpName)
+        w.writeText("credential_id"); writeByteArrayAsIntArray(w, pk.credentialId)
+        w.writeText("user_handle"); writeByteArrayAsIntArray(w, pk.userHandle)
+        w.writeText("user_name"); w.writeText(pk.userName)
+        w.writeText("private_key_pkcs8"); writeByteArrayAsIntArray(w, pk.privateKeyPkcs8)
+        w.writeText("sign_count"); w.writeUInt(pk.signCount)
+        w.writeText("created_at_ms"); w.writeUInt(pk.createdAtMs)
+    }
+
+    private fun readPasskey(r: Reader): PasskeyCredential {
+        val n = r.readMapHeader()
+        var rpId = ""
+        var rpName = ""
+        var credId = ByteArray(0)
+        var userHandle = ByteArray(0)
+        var userName = ""
+        var priv = ByteArray(0)
+        var signCount = 0L
+        var createdAtMs = 0L
+        var i = 0
+        while (n == -1 || i < n) {
+            if (n == -1 && r.peekBreak()) { r.readBreak(); break }
+            when (r.readText()) {
+                "rp_id" -> rpId = r.readText()
+                "rp_name" -> rpName = r.readText()
+                "credential_id" -> credId = readIntArrayAsByteArray(r)
+                "user_handle" -> userHandle = readIntArrayAsByteArray(r)
+                "user_name" -> userName = r.readText()
+                "private_key_pkcs8" -> priv = readIntArrayAsByteArray(r)
+                "sign_count" -> signCount = r.readUInt()
+                "created_at_ms" -> createdAtMs = r.readUInt()
+                else -> r.skipValue()
+            }
+            i++
+        }
+        return PasskeyCredential(rpId, rpName, credId, userHandle, userName, priv, signCount, createdAtMs)
+    }
+
+    private fun writeRecoverySlots(w: Writer, slots: List<RecoverySlot>) {
+        w.writeArrayHeader(slots.size)
+        for (slot in slots) {
+            w.writeMapHeader(5)
+            w.writeText("slot_id"); writeUuid(w, slot.slotId)
+            w.writeText("created_at_ms"); w.writeUInt(slot.createdAtMs)
+            w.writeText("kem_ct")
+            w.writeMapHeader(2)
+            w.writeText("x25519_ephemeral_pk"); writeByteArrayAsIntArray(w, slot.kemCt.x25519EphemeralPk)
+            w.writeText("ml_kem_ct"); writeByteArrayAsIntArray(w, slot.kemCt.mlKemCt)
+            w.writeText("nonce"); writeByteArrayAsIntArray(w, slot.nonce)
+            w.writeText("wrapped_payload"); writeByteArrayAsIntArray(w, slot.wrappedPayload)
+        }
+    }
+
+    private fun readRecoverySlot(r: Reader): RecoverySlot {
+        val n = r.readMapHeader()
+        var slotId: UUID? = null
+        var createdAtMs = 0L
+        var kemCt = HybridCiphertext()
+        var nonce = ByteArray(24)
+        var wrapped = ByteArray(0)
+        var i = 0
+        while (n == -1 || i < n) {
+            if (n == -1 && r.peekBreak()) { r.readBreak(); break }
+            when (r.readText()) {
+                "slot_id" -> slotId = readUuid(r)
+                "created_at_ms" -> createdAtMs = r.readUInt()
+                "kem_ct" -> {
+                    val m = r.readMapHeader()
+                    var eph = ByteArray(32)
+                    var mlCt = ByteArray(0)
+                    var j = 0
+                    while (m == -1 || j < m) {
+                        if (m == -1 && r.peekBreak()) { r.readBreak(); break }
+                        when (r.readText()) {
+                            "x25519_ephemeral_pk" -> eph = readIntArrayAsByteArray(r)
+                            "ml_kem_ct" -> mlCt = readIntArrayAsByteArray(r)
+                            else -> r.skipValue()
+                        }
+                        j++
+                    }
+                    kemCt = HybridCiphertext(eph, mlCt)
+                }
+                "nonce" -> nonce = readIntArrayAsByteArray(r)
+                "wrapped_payload" -> wrapped = readIntArrayAsByteArray(r)
+                else -> r.skipValue()
+            }
+            i++
+        }
+        return RecoverySlot(slotId!!, createdAtMs, kemCt, nonce, wrapped)
     }
 
     private fun readCustomFieldValue(r: Reader): CustomFieldValue {
@@ -395,12 +613,14 @@ object CborCodec {
     }
 
     private fun writeSnapshotSignature(w: Writer, s: SnapshotSignature) {
-        w.writeMapHeader(5)
+        w.writeMapHeader(7)
         w.writeText("signer_device_id"); writeUuid(w, s.signerDeviceId)
         w.writeText("signer_name"); w.writeText(s.signerName)
         w.writeText("signer_pubkey"); writeByteArrayAsIntArray(w, s.signerPubkey)
+        w.writeText("signer_pq_pubkey"); writeByteArrayAsIntArray(w, s.signerPqPubkey)
         w.writeText("signed_at_ms"); w.writeUInt(s.signedAtMs)
         w.writeText("signature"); writeByteArrayAsIntArray(w, s.signature)
+        w.writeText("pq_signature"); writeByteArrayAsIntArray(w, s.pqSignature)
     }
 
     private fun readSnapshotSignature(r: Reader): SnapshotSignature {
@@ -408,8 +628,10 @@ object CborCodec {
         var devId: UUID? = null
         var name = ""
         var pubkey = ByteArray(32)
+        var pqPubkey = ByteArray(0)
         var signedAt = 0L
         var sig = ByteArray(64)
+        var pqSig = ByteArray(0)
         var i = 0
         while (n == -1 || i < n) {
             if (n == -1 && r.peekBreak()) { r.readBreak(); break }
@@ -417,13 +639,15 @@ object CborCodec {
                 "signer_device_id" -> devId = readUuid(r)
                 "signer_name" -> name = r.readText()
                 "signer_pubkey" -> pubkey = readIntArrayAsByteArray(r)
+                "signer_pq_pubkey" -> pqPubkey = readIntArrayAsByteArray(r)
                 "signed_at_ms" -> signedAt = r.readUInt()
                 "signature" -> sig = readIntArrayAsByteArray(r)
+                "pq_signature" -> pqSig = readIntArrayAsByteArray(r)
                 else -> r.skipValue()
             }
             i++
         }
-        return SnapshotSignature(devId!!, name, pubkey, signedAt, sig)
+        return SnapshotSignature(devId!!, name, pubkey, pqPubkey, signedAt, sig, pqSig)
     }
 
     private inline fun <T> writeLwwField(w: Writer, field: LwwField<T>, writeVal: (T) -> Unit) {
@@ -441,9 +665,11 @@ object CborCodec {
         }
     }
 
+    @Suppress("UNCHECKED_CAST")
     private inline fun <T> readLwwField(r: Reader, readVal: () -> T): LwwField<T> {
         val n = r.readMapHeader()
         var value: T? = null
+        var hasValue = false
         var hlc = Hlc.ZERO
         var author = ""
         val history = mutableListOf<FieldRevision<T>>()
@@ -451,7 +677,10 @@ object CborCodec {
         while (n == -1 || i < n) {
             if (n == -1 && r.peekBreak()) { r.readBreak(); break }
             when (r.readText()) {
-                "value" -> value = readVal()
+                "value" -> {
+                    value = readVal()
+                    hasValue = true
+                }
                 "hlc" -> hlc = readHlc(r)
                 "author_device" -> author = r.readText()
                 "history" -> {
@@ -461,20 +690,24 @@ object CborCodec {
                         if (len == -1 && r.peekBreak()) { r.readBreak(); break }
                         val rn = r.readMapHeader()
                         var rv: T? = null
+                        var hasRv = false
                         var rhlc = Hlc.ZERO
                         var rauth = ""
                         var k = 0
                         while (rn == -1 || k < rn) {
                             if (rn == -1 && r.peekBreak()) { r.readBreak(); break }
                             when (r.readText()) {
-                                "value" -> rv = readVal()
+                                "value" -> {
+                                    rv = readVal()
+                                    hasRv = true
+                                }
                                 "hlc" -> rhlc = readHlc(r)
                                 "author_device" -> rauth = r.readText()
                                 else -> r.skipValue()
                             }
                             k++
                         }
-                        if (rv != null) history.add(FieldRevision(rv, rhlc, rauth))
+                        if (hasRv) history.add(FieldRevision(rv as T, rhlc, rauth))
                         j++
                     }
                 }
@@ -482,7 +715,8 @@ object CborCodec {
             }
             i++
         }
-        return LwwField(value!!, hlc, author, history)
+        check(hasValue) { "Missing LwwField value" }
+        return LwwField(value as T, hlc, author, history)
     }
 
     private fun writeHlc(w: Writer, hlc: Hlc) {

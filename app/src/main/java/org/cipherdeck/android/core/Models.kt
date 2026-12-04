@@ -4,6 +4,8 @@ import org.bouncycastle.crypto.digests.Blake3Digest
 import org.bouncycastle.crypto.generators.Ed25519KeyPairGenerator
 import org.bouncycastle.crypto.params.Ed25519KeyGenerationParameters
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.pqc.crypto.mldsa.MLDSAParameters
+import org.bouncycastle.pqc.crypto.mldsa.MLDSAPrivateKeyParameters
 import java.security.SecureRandom
 import java.util.UUID
 
@@ -117,6 +119,86 @@ data class AttachmentRef(
     val size: Long = 0L,
 )
 
+enum class TotpAlgorithm {
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+data class TotpConfig(
+    val secret: String = "",
+    val issuer: String = "",
+    val account: String = "",
+    val algorithm: TotpAlgorithm = TotpAlgorithm.Sha1,
+    val digits: Int = 6,
+    val period: Int = 30,
+)
+
+data class PasskeyCredential(
+    val rpId: String = "",
+    val rpName: String = "",
+    val credentialId: ByteArray = ByteArray(0),
+    val userHandle: ByteArray = ByteArray(0),
+    val userName: String = "",
+    val privateKeyPkcs8: ByteArray = ByteArray(0),
+    val signCount: Long = 0L,
+    val createdAtMs: Long = 0L,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PasskeyCredential) return false
+        return rpId == other.rpId &&
+            rpName == other.rpName &&
+            credentialId.contentEquals(other.credentialId) &&
+            userHandle.contentEquals(other.userHandle) &&
+            userName == other.userName &&
+            privateKeyPkcs8.contentEquals(other.privateKeyPkcs8) &&
+            signCount == other.signCount &&
+            createdAtMs == other.createdAtMs
+    }
+
+    override fun hashCode(): Int {
+        var r = rpId.hashCode()
+        r = 31 * r + credentialId.contentHashCode()
+        r = 31 * r + signCount.hashCode()
+        return r
+    }
+}
+
+data class HybridCiphertext(
+    val x25519EphemeralPk: ByteArray = ByteArray(32),
+    val mlKemCt: ByteArray = ByteArray(0),
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is HybridCiphertext) return false
+        return x25519EphemeralPk.contentEquals(other.x25519EphemeralPk) &&
+            mlKemCt.contentEquals(other.mlKemCt)
+    }
+
+    override fun hashCode(): Int = 31 * x25519EphemeralPk.contentHashCode() + mlKemCt.contentHashCode()
+}
+
+data class RecoverySlot(
+    val slotId: UUID,
+    val createdAtMs: Long,
+    val kemCt: HybridCiphertext,
+    val nonce: ByteArray,
+    val wrappedPayload: ByteArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is RecoverySlot) return false
+        return slotId == other.slotId &&
+            createdAtMs == other.createdAtMs &&
+            kemCt == other.kemCt &&
+            nonce.contentEquals(other.nonce) &&
+            wrappedPayload.contentEquals(other.wrappedPayload)
+    }
+
+    override fun hashCode(): Int = slotId.hashCode()
+}
+
 data class Card(
     val id: UUID,
     var kind: LwwField<CardKind>,
@@ -132,6 +214,8 @@ data class Card(
     var iconColor: LwwField<String>,
     val customFields: MutableMap<String, LwwField<CustomFieldValue>> = linkedMapOf(),
     val attachments: MutableMap<String, LwwField<AttachmentRef>> = linkedMapOf(),
+    var totp: LwwField<TotpConfig?> = LwwField(null, Hlc(0, 0, UUID(0, 0)), ""),
+    var passkeys: LwwField<List<PasskeyCredential>> = LwwField(emptyList(), Hlc(0, 0, UUID(0, 0)), ""),
     var createdAtMs: Long,
     var deleted: Hlc? = null,
 ) {
@@ -148,6 +232,8 @@ data class Card(
             tags.hlc,
             favorite.hlc,
             iconColor.hlc,
+            totp.hlc,
+            passkeys.hlc,
         ).max()
         for (f in customFields.values) {
             if (f.hlc > maxHlc) maxHlc = f.hlc
@@ -210,6 +296,8 @@ data class Card(
         iconColor = iconColor.deepCopy(),
         customFields = customFields.mapValuesTo(linkedMapOf()) { it.value.deepCopy() },
         attachments = attachments.mapValuesTo(linkedMapOf()) { it.value.deepCopy() },
+        totp = totp.deepCopy(),
+        passkeys = passkeys.deepCopy(),
         createdAtMs = createdAtMs,
         deleted = deleted,
     )
@@ -235,6 +323,8 @@ data class Card(
                 tags = LwwField(emptyList(), hlc, deviceName),
                 favorite = LwwField(false, hlc, deviceName),
                 iconColor = LwwField("", hlc, deviceName),
+                totp = LwwField(null, hlc, deviceName),
+                passkeys = LwwField(emptyList(), hlc, deviceName),
                 createdAtMs = hlc.unixMs,
                 deleted = null,
             )
@@ -273,6 +363,8 @@ data class DeviceIdentity(
     val deviceId: UUID,
     val deviceName: String,
     val ed25519Pubkey: ByteArray,
+    val mlDsaPubkey: ByteArray = ByteArray(0),
+    val pqKemPubkey: ByteArray = ByteArray(0),
     val firstSeenMs: Long,
 ) {
     override fun equals(other: Any?): Boolean {
@@ -281,6 +373,8 @@ data class DeviceIdentity(
         return deviceId == other.deviceId &&
             deviceName == other.deviceName &&
             ed25519Pubkey.contentEquals(other.ed25519Pubkey) &&
+            mlDsaPubkey.contentEquals(other.mlDsaPubkey) &&
+            pqKemPubkey.contentEquals(other.pqKemPubkey) &&
             firstSeenMs == other.firstSeenMs
     }
 
@@ -288,6 +382,7 @@ data class DeviceIdentity(
         var result = deviceId.hashCode()
         result = 31 * result + deviceName.hashCode()
         result = 31 * result + ed25519Pubkey.contentHashCode()
+        result = 31 * result + mlDsaPubkey.contentHashCode()
         result = 31 * result + firstSeenMs.hashCode()
         return result
     }
@@ -297,8 +392,10 @@ data class SnapshotSignature(
     val signerDeviceId: UUID,
     val signerName: String,
     val signerPubkey: ByteArray,
+    val signerPqPubkey: ByteArray = ByteArray(0),
     val signedAtMs: Long,
     val signature: ByteArray,
+    val pqSignature: ByteArray = ByteArray(0),
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -306,16 +403,20 @@ data class SnapshotSignature(
         return signerDeviceId == other.signerDeviceId &&
             signerName == other.signerName &&
             signerPubkey.contentEquals(other.signerPubkey) &&
+            signerPqPubkey.contentEquals(other.signerPqPubkey) &&
             signedAtMs == other.signedAtMs &&
-            signature.contentEquals(other.signature)
+            signature.contentEquals(other.signature) &&
+            pqSignature.contentEquals(other.pqSignature)
     }
 
     override fun hashCode(): Int {
         var result = signerDeviceId.hashCode()
         result = 31 * result + signerName.hashCode()
         result = 31 * result + signerPubkey.contentHashCode()
+        result = 31 * result + signerPqPubkey.contentHashCode()
         result = 31 * result + signedAtMs.hashCode()
         result = 31 * result + signature.contentHashCode()
+        result = 31 * result + pqSignature.contentHashCode()
         return result
     }
 }
@@ -333,9 +434,12 @@ class Vault(
     val deviceId: UUID,
     var deviceName: String,
     val signingSeed: ByteArray,
+    val pqSigningSeed: ByteArray = ByteArray(32),
     val trustedDevices: MutableMap<UUID, DeviceIdentity> = linkedMapOf(),
     val cards: MutableMap<UUID, Card> = linkedMapOf(),
+    val purgedCards: MutableMap<UUID, Hlc> = linkedMapOf(),
     val blobs: MutableMap<String, ByteArray> = linkedMapOf(),
+    val recoverySlots: MutableList<RecoverySlot> = mutableListOf(),
     var snapshotSignature: SnapshotSignature? = null,
     var syncConfig: EmbeddedSyncConfig? = null,
 ) {
@@ -346,6 +450,17 @@ class Vault(
     fun addCard(card: Card): UUID {
         cards[card.id] = card
         return card.id
+    }
+
+    /**
+     * Permanently remove a card and record a CRDT purge tombstone so older copies
+     * are not resurrected during sync. Returns whether the card was present.
+     */
+    fun purgeCard(id: UUID): Boolean {
+        val removed = cards.remove(id)
+        val prev = listOfNotNull(removed?.maxHlc(), purgedCards[id]).maxOrNull()
+        purgedCards[id] = Hlc.tick(prev, deviceId)
+        return removed != null
     }
 
     fun storeBlob(data: ByteArray): String {
@@ -411,36 +526,59 @@ class Vault(
         deviceId = deviceId,
         deviceName = deviceName,
         signingSeed = signingSeed.copyOf(),
+        pqSigningSeed = pqSigningSeed.copyOf(),
         trustedDevices = trustedDevices.mapValuesTo(linkedMapOf()) { (_, d) ->
-            d.copy(ed25519Pubkey = d.ed25519Pubkey.copyOf())
+            d.copy(
+                ed25519Pubkey = d.ed25519Pubkey.copyOf(),
+                mlDsaPubkey = d.mlDsaPubkey.copyOf(),
+                pqKemPubkey = d.pqKemPubkey.copyOf(),
+            )
         },
         cards = cards.mapValuesTo(linkedMapOf()) { it.value.deepCopy() },
+        purgedCards = purgedCards.toMutableMap(),
         blobs = blobs.mapValuesTo(linkedMapOf()) { it.value.copyOf() },
+        recoverySlots = recoverySlots.map {
+            it.copy(
+                kemCt = it.kemCt.copy(
+                    x25519EphemeralPk = it.kemCt.x25519EphemeralPk.copyOf(),
+                    mlKemCt = it.kemCt.mlKemCt.copyOf(),
+                ),
+                nonce = it.nonce.copyOf(),
+                wrappedPayload = it.wrappedPayload.copyOf(),
+            )
+        }.toMutableList(),
         snapshotSignature = snapshotSignature?.let {
             it.copy(
                 signerPubkey = it.signerPubkey.copyOf(),
+                signerPqPubkey = it.signerPqPubkey.copyOf(),
                 signature = it.signature.copyOf(),
+                pqSignature = it.pqSignature.copyOf(),
             )
         },
         syncConfig = syncConfig?.copy(),
     )
 
     companion object {
-        const val CURRENT_FORMAT_VERSION = 1
+        const val V1_FORMAT_VERSION = 1
+        const val CURRENT_FORMAT_VERSION = 2
         const val MAX_ATTACHMENT_BYTES = 1024 * 1024 // 1 MiB (strictly < 1_048_576 bytes)
 
         fun create(vaultName: String, deviceName: String): Vault {
             val rng = SecureRandom()
             val deviceId = UUID.randomUUID()
             val seed = ByteArray(32).also { rng.nextBytes(it) }
+            val pqSeed = ByteArray(32).also { rng.nextBytes(it) }
             val priv = Ed25519PrivateKeyParameters(seed, 0)
             val pub = priv.generatePublicKey().encoded
+            val mlPriv = MLDSAPrivateKeyParameters(MLDSAParameters.ml_dsa_65, pqSeed)
+            val mlPub = mlPriv.publicKey
             val hlc = Hlc.now(deviceId)
             val trusted = linkedMapOf(
                 deviceId to DeviceIdentity(
                     deviceId = deviceId,
                     deviceName = deviceName,
                     ed25519Pubkey = pub,
+                    mlDsaPubkey = mlPub,
                     firstSeenMs = hlc.unixMs,
                 )
             )
@@ -450,6 +588,7 @@ class Vault(
                 deviceId = deviceId,
                 deviceName = deviceName,
                 signingSeed = seed,
+                pqSigningSeed = pqSeed,
                 trustedDevices = trusted,
             )
         }

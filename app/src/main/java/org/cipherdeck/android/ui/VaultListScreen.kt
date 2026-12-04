@@ -58,6 +58,7 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.MergeType
 import androidx.compose.material.icons.outlined.Password
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -73,6 +74,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -120,25 +122,29 @@ fun VaultListScreen(
 
     var searchMode by remember { mutableStateOf(false) }
     var search by remember { mutableStateOf("") }
-    var filter by remember { mutableStateOf("all") } // all, logins, notes, favorites, trash
+    var filter by remember { mutableStateOf("all") } // all, logins, notes, favorites, weak, trash
+    var sortBy by remember { mutableStateOf("title") } // title, modified, strength
     var folderFilter by remember { mutableStateOf<String?>(null) }
     var showFolderSheet by remember { mutableStateOf(false) }
     var overflowMenu by remember { mutableStateOf(false) }
     var addSheet by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf<Set<UUID>>(emptySet()) }
+    var confirmBulkDelete by remember { mutableStateOf(false) }
     val selectionMode = selectedIds.isNotEmpty()
 
     val clearSeconds = vm.settings.int("security.clipboard_clear_seconds", 30)
 
     val folders = remember(state.revision, state.vault.cards.size) { state.vault.folders() }
 
-    val cards = remember(state.revision, state.vault.cards.size, filter, folderFilter, search) {
+    val cards = remember(state.revision, state.vault.cards.size, filter, sortBy, folderFilter, search) {
         val base = if (filter == "trash") state.vault.trashedCards() else state.vault.activeCards()
         base.filter { c ->
             val typeMatch = when (filter) {
                 "logins" -> c.kind.value == CardKind.Login
                 "notes" -> c.kind.value == CardKind.Note
                 "favorites" -> c.favorite.value
+                "weak" -> c.kind.value == CardKind.Login && c.password.value.isNotEmpty() &&
+                    org.cipherdeck.android.core.PasswordGen.estimateEntropyBits(c.password.value) < 50.0
                 else -> true
             }
             val folderMatch = folderFilter == null || c.folder.value.trim() == folderFilter
@@ -152,7 +158,15 @@ fun VaultListScreen(
                 c.tags.value.any { it.contains(q, true) } ||
                 c.notesMarkdown.value.contains(q, true)
             typeMatch && folderMatch && searchMatch
-        }.sortedWith(compareByDescending<Card> { it.favorite.value }.thenBy { it.title.value.lowercase() })
+        }.sortedWith(
+            when (sortBy) {
+                "modified" -> compareByDescending<Card> { it.favorite.value }.thenByDescending { it.maxHlc().unixMs }
+                "strength" -> compareByDescending<Card> { it.favorite.value }.thenBy {
+                    if (it.kind.value == CardKind.Login) org.cipherdeck.android.core.PasswordGen.estimateEntropyBits(it.password.value) else 999.0
+                }
+                else -> compareByDescending<Card> { it.favorite.value }.thenBy { it.title.value.lowercase() }
+            }
+        )
     }
 
     Scaffold(
@@ -184,10 +198,7 @@ fun VaultListScreen(
                             }) { Icon(Icons.Filled.Star, "Toggle favorite") }
                         }
                         IconButton(onClick = {
-                            val ids = selectedIds.toList()
-                            if (filter == "trash") vm.purgeCards(ids)
-                            else vm.deleteCards(ids)
-                            selectedIds = emptySet()
+                            confirmBulkDelete = true
                         }) { Icon(Icons.Filled.Delete, "Delete") }
                     },
                 )
@@ -204,7 +215,7 @@ fun VaultListScreen(
                             )
                             val (sigLabel, sigColor) = when (state.signature) {
                                 VaultCrypto.SignatureVerification.VerifiedTrusted ->
-                                    "Ed25519 Verified" to Color(0xFF2EC27E)
+                                    (if (state.vault.formatVersion >= 2) "PQ Hybrid Verified" else "Ed25519 Verified") to Color(0xFF2EC27E)
                                 VaultCrypto.SignatureVerification.VerifiedUnknownDevice ->
                                     "New Device Signature" to Color(0xFFE5A50A)
                                 VaultCrypto.SignatureVerification.InvalidSignature ->
@@ -308,6 +319,7 @@ fun VaultListScreen(
                     "logins" to "Logins",
                     "notes" to "Notes",
                     "favorites" to "Favorites",
+                    "weak" to "Weak",
                     "trash" to "Trash",
                 )
                 for ((k, label) in chips) {
@@ -317,6 +329,25 @@ fun VaultListScreen(
                         label = { Text(label) },
                     )
                 }
+                FilterChip(
+                    selected = sortBy != "title",
+                    onClick = {
+                        sortBy = when (sortBy) {
+                            "title" -> "modified"
+                            "modified" -> "strength"
+                            else -> "title"
+                        }
+                    },
+                    label = {
+                        Text(
+                            when (sortBy) {
+                                "modified" -> "Sort: Modified"
+                                "strength" -> "Sort: Strength"
+                                else -> "Sort: Title"
+                            },
+                        )
+                    },
+                )
                 if (folders.isNotEmpty()) {
                     FilterChip(
                         selected = folderFilter != null,
@@ -496,6 +527,34 @@ fun VaultListScreen(
                 }
             }
         }
+    }
+
+    if (confirmBulkDelete && selectedIds.isNotEmpty()) {
+        val count = selectedIds.size
+        val inTrash = filter == "trash"
+        AlertDialog(
+            onDismissRequest = { confirmBulkDelete = false },
+            title = { Text(if (inTrash) "Permanently Delete $count Cards?" else "Move $count Cards to Trash?") },
+            text = {
+                Text(
+                    if (inTrash) "This permanently removes $count selected card(s) and propagates deletion across synced devices."
+                    else "Move $count selected card(s) to Trash? You can restore them later.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val ids = selectedIds.toList()
+                    if (inTrash) vm.purgeCards(ids) else vm.deleteCards(ids)
+                    selectedIds = emptySet()
+                    confirmBulkDelete = false
+                }) {
+                    Text(if (inTrash) "Delete Permanently" else "Move to Trash", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBulkDelete = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 
