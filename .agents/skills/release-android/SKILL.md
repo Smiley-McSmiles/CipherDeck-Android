@@ -14,7 +14,7 @@ description: >-
 - Keystore: `~/keystores/android-release.jks` with credentials in `~/keystores/android-release.txt` (`storepass`, `keypass`, `alias`). Never print or echo passwords.
 
 ## Steps
-1. **Bump version** in `app/build.gradle.kts` (`versionCode` and `versionName`).
+1. **Bump version** in `app/build.gradle.kts`: check `git describe --tags --abbrev=0` and increment `versionName` by one **patch** version (unless instructed otherwise) while incrementing `versionCode`.
 2. **Run unit tests:**
    ```bash
    JAVA_HOME="$HOME/jdk21" ANDROID_HOME="$HOME/Android/Sdk" ./gradlew test
